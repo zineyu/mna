@@ -1,10 +1,10 @@
 use std::fmt::Write as _;
 
 use clap::Parser;
-use mini_nix_agent::cli::{Cli, Commands};
+use mini_nix_agent::cli::{Cli, Commands, EnvSubcommand, OutputFormat, SessionsSubcommand};
 use mini_nix_agent::core::{
-    EnvHealth, EnvSnapshot, Message, OutputStream, RuntimeEvent, SessionMetrics, SessionRecord,
-    SessionStatus, ToolCall, ToolResult,
+    EnvHealth, EnvSnapshot, FlakeSource, Message, OutputStream, RuntimeEvent, SessionMetrics,
+    SessionRecord, SessionStatus, ToolCall, ToolResult,
 };
 use mini_nix_agent::tui::input::InputState;
 use mini_nix_agent::tui::state::{
@@ -44,10 +44,13 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
-fn cli_parses_tui_subcommand_and_run_tui_flag() {
+fn cli_parses_bare_tui_run_env_and_sessions_subcommands() {
+    let bare = Cli::try_parse_from(["mini-nix-agent"]).expect("bare cli should parse");
+    assert!(bare.command.is_none());
+
     let tui_bare = Cli::try_parse_from(["mini-nix-agent", "tui"]).expect("tui should parse");
     match tui_bare.command {
-        Commands::Tui(args) => {
+        Some(Commands::Tui(args)) => {
             assert!(args.task.is_none());
             assert!(!args.common.nix.pure);
         }
@@ -57,7 +60,6 @@ fn cli_parses_tui_subcommand_and_run_tui_flag() {
     let tui_opts = Cli::try_parse_from([
         "mini-nix-agent",
         "tui",
-        "-t",
         "hello",
         "--model",
         "claude-sonnet-4",
@@ -65,28 +67,60 @@ fn cli_parses_tui_subcommand_and_run_tui_flag() {
     ])
     .expect("tui with options should parse");
     match tui_opts.command {
-        Commands::Tui(args) => {
+        Some(Commands::Tui(args)) => {
             assert_eq!(args.task.as_deref(), Some("hello"));
-            assert_eq!(args.common.model, "claude-sonnet-4");
+            assert_eq!(args.common.model.as_deref(), Some("claude-sonnet-4"));
             assert!(args.common.nix.pure);
         }
         other => panic!("expected Tui command, got {other:?}"),
     }
 
-    let run_tui = Cli::try_parse_from(["mini-nix-agent", "run", "--tui", "-t", "hi"])
-        .expect("run --tui should parse");
-    match run_tui.command {
-        Commands::Run(args) => {
-            assert!(args.tui);
+    let run_cmd = Cli::try_parse_from(["mini-nix-agent", "run", "--format", "plain", "hi"])
+        .expect("run --format should parse");
+    match run_cmd.command {
+        Some(Commands::Run(args)) => {
+            assert_eq!(args.format, Some(OutputFormat::Plain));
             assert_eq!(args.task.as_deref(), Some("hi"));
         }
         other => panic!("expected Run command, got {other:?}"),
     }
 
-    assert!(
-        Cli::try_parse_from(["mini-nix-agent", "run", "--tui", "--no-interactive"]).is_err(),
-        "--tui and --no-interactive should conflict"
-    );
+    assert!(matches!(
+        Cli::try_parse_from(["mini-nix-agent", "env", "init", "--print"])
+            .unwrap()
+            .command,
+        Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Init { print: true, .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["mini-nix-agent", "env", "check", "--show-expr"])
+            .unwrap()
+            .command,
+        Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Check { show_expr: true, .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["mini-nix-agent", "env", "clean"])
+            .unwrap()
+            .command,
+        Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Clean { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["mini-nix-agent", "sessions", "list", "--all"])
+            .unwrap()
+            .command,
+        Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::List { all: true, .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["mini-nix-agent", "sessions", "export", "s-1", "-o", "out.json"])
+            .unwrap()
+            .command,
+        Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::Export { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["mini-nix-agent", "sessions", "delete", "s-1"])
+            .unwrap()
+            .command,
+        Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::Delete { .. })
+    ));
 }
 
 #[test]
@@ -135,7 +169,7 @@ fn sanitize_strips_ansi_and_control_characters() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn tui_state_applies_events_truncates_and_scrolls() {
+fn tui_state_applies_events_reasoning_truncates_and_scrolls() {
     let mut state = TuiState::new(
         fake_env_info(),
         "gpt-4o".to_string(),
@@ -144,14 +178,22 @@ fn tui_state_applies_events_truncates_and_scrolls() {
         3.0,
     );
     state.push_user_message("check files");
+    state.apply_event(&RuntimeEvent::AssistantReasoningDelta("think ".to_string()));
+    state.apply_event(&RuntimeEvent::AssistantReasoningDelta("hard".to_string()));
     state.apply_event(&RuntimeEvent::AssistantTextDelta("Let me ".to_string()));
     state.apply_event(&RuntimeEvent::AssistantTextDelta("check.".to_string()));
     state.apply_event(&RuntimeEvent::AssistantMessage {
         content: "Let me check.".to_string(),
-        reasoning: None,
+        reasoning: Some("think hard".to_string()),
         tool_calls: Vec::new(),
     });
-    assert!(matches!(&state.entries[1], TimelineEntry::Assistant(s) if s == "Let me check."));
+    match &state.entries[1].entry {
+        TimelineEntry::Assistant(entry) => {
+            assert_eq!(entry.reasoning, "think hard");
+            assert_eq!(entry.content, "Let me check.");
+        }
+        other => panic!("expected assistant entry, got {other:?}"),
+    }
 
     state.apply_event(&RuntimeEvent::ToolCallStarted {
         call_id: "c1".to_string(),
@@ -174,7 +216,7 @@ fn tui_state_applies_events_truncates_and_scrolls() {
         result: ToolResult::bash("", 0, Some("using LKG shell".to_string()), 0, 0),
     });
 
-    match &state.entries[2] {
+    match &state.entries[2].entry {
         TimelineEntry::Command(cmd) => {
             assert!(cmd.finished);
             assert!(cmd.streamed);
@@ -185,26 +227,6 @@ fn tui_state_applies_events_truncates_and_scrolls() {
             assert_eq!(cmd.lines[0].stream, OutputStream::Stdout);
             assert_eq!(cmd.lines[1].text, "warn line");
             assert_eq!(cmd.lines[1].stream, OutputStream::Stderr);
-        }
-        other => panic!("expected command entry, got {other:?}"),
-    }
-
-    // Non-streamed command output is populated on ToolCallFinished.
-    state.apply_event(&RuntimeEvent::ToolCallStarted {
-        call_id: "c2".to_string(),
-        tool_name: "bash".to_string(),
-        arguments: json!({ "command": "echo hi" }),
-    });
-    state.apply_event(&RuntimeEvent::ToolCallFinished {
-        call_id: "c2".to_string(),
-        tool_name: "bash".to_string(),
-        result: ToolResult::bash("hi\n", 0, None, 0, 0),
-    });
-    match state.entries.last().unwrap() {
-        TimelineEntry::Command(cmd) => {
-            assert!(!cmd.streamed);
-            assert_eq!(cmd.lines.len(), 1);
-            assert_eq!(cmd.lines[0].text, "hi");
         }
         other => panic!("expected command entry, got {other:?}"),
     }
@@ -224,7 +246,7 @@ fn tui_state_applies_events_truncates_and_scrolls() {
         stream: OutputStream::Stdout,
         chunk: big,
     });
-    match state.entries.last().unwrap() {
+    match &state.entries.last().unwrap().entry {
         TimelineEntry::Command(cmd) => {
             assert_eq!(cmd.lines.len(), MAX_COMMAND_OUTPUT_LINES);
             assert_eq!(cmd.truncated_lines, 50);
@@ -234,10 +256,12 @@ fn tui_state_applies_events_truncates_and_scrolls() {
     }
 
     state.apply_event(&RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded {
-        source: mini_nix_agent::core::FlakeSource::Agent,
+        source: FlakeSource::Agent,
         flake_path: "/x".to_string(),
         error: "syntax error".to_string(),
     }));
+    assert!(matches!(state.env_health, EnvHealth::Degraded { .. }));
+
     state.apply_event(&RuntimeEvent::MetricsUpdated(SessionMetrics {
         provider: "openai".to_string(),
         model_name: "gpt-4o".to_string(),
@@ -253,7 +277,6 @@ fn tui_state_applies_events_truncates_and_scrolls() {
     });
     assert_eq!(state.stats.n_calls, 2);
 
-    // Scroll & auto-follow behavior.
     state.sync_scroll_metrics(100, 20);
     assert!(state.follow);
     assert_eq!(state.scroll_offset, 80);
@@ -272,10 +295,12 @@ fn tui_state_applies_events_truncates_and_scrolls() {
 
     state.toggle_collapse_outputs();
     assert!(state.collapse_outputs);
+    state.toggle_reasoning();
+    assert!(!state.show_reasoning);
 }
 
 #[test]
-fn tui_state_load_resumed_replays_structured_tool_results() {
+fn tui_state_load_resumed_replays_structured_tool_results_and_reasoning() {
     let record = SessionRecord {
         id: "s-123".to_string(),
         task: "fix bug".to_string(),
@@ -297,7 +322,7 @@ fn tui_state_load_resumed_replays_structured_tool_results() {
             Message::user("fix bug", 1.0),
             Message::assistant(
                 "Running tests.",
-                None,
+                Some("need to check".to_string()),
                 Vec::new(),
                 vec![ToolCall {
                     id: "tc1".to_string(),
@@ -330,9 +355,15 @@ fn tui_state_load_resumed_replays_structured_tool_results() {
 
     assert_eq!(state.session_id.as_deref(), Some("s-123"));
     assert_eq!(state.stats.n_calls, 1);
-    assert!(matches!(state.entries[0], TimelineEntry::User(_)));
-    assert!(matches!(state.entries[1], TimelineEntry::Assistant(_)));
-    match &state.entries[2] {
+    assert!(matches!(state.entries[0].entry, TimelineEntry::User(_)));
+    match &state.entries[1].entry {
+        TimelineEntry::Assistant(entry) => {
+            assert_eq!(entry.content, "Running tests.");
+            assert_eq!(entry.reasoning, "need to check");
+        }
+        other => panic!("expected assistant entry, got {other:?}"),
+    }
+    match &state.entries[2].entry {
         TimelineEntry::Command(cmd) => {
             assert_eq!(cmd.command, "cargo test");
             assert!(cmd.finished);
@@ -342,11 +373,14 @@ fn tui_state_load_resumed_replays_structured_tool_results() {
         }
         other => panic!("expected command entry, got {other:?}"),
     }
-    assert!(matches!(state.entries[3], TimelineEntry::Notice { .. }));
+    assert!(matches!(
+        state.entries[3].entry,
+        TimelineEntry::Notice { .. }
+    ));
 }
 
 #[test]
-fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
+fn tui_renders_reasoning_env_health_and_caches_layout() {
     let mut state = TuiState::new(
         fake_env_info(),
         "gpt-4o".to_string(),
@@ -355,18 +389,23 @@ fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
         3.0,
     );
 
-    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
     term.draw(|f| ui::render(f, &mut state)).unwrap();
     let idle_text = buffer_text(&term);
     assert!(idle_text.contains("mini-nix-agent"));
     assert!(idle_text.contains("IDLE"));
-    assert!(idle_text.contains("Ready."));
 
     state.phase = RunPhase::Running;
     state.push_user_message("run checks");
+    state.apply_event(&RuntimeEvent::AssistantReasoningDelta(
+        "analyzing".to_string(),
+    ));
+    state.apply_event(&RuntimeEvent::AssistantTextDelta(
+        "Checking repo...".to_string(),
+    ));
     state.apply_event(&RuntimeEvent::AssistantMessage {
         content: "Checking repo...".to_string(),
-        reasoning: None,
+        reasoning: Some("analyzing".to_string()),
         tool_calls: Vec::new(),
     });
     state.apply_event(&RuntimeEvent::ToolCallStarted {
@@ -382,40 +421,48 @@ fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
     term.draw(|f| ui::render(f, &mut state)).unwrap();
     let running_text = buffer_text(&term);
     assert!(running_text.contains("RUNNING"));
+    assert!(running_text.contains("Thinking"));
+    assert!(running_text.contains("analyzing"));
     assert!(running_text.contains("hello world"));
 
-    state.toggle_collapse_outputs();
-    term.draw(|f| ui::render(f, &mut state)).unwrap();
-    let collapsed_text = buffer_text(&term);
-    assert!(collapsed_text.contains("[COLLAPSED]"));
-    assert!(collapsed_text.contains("hidden"));
+    // Verify per-item layout cache is populated and reused across unchanged renders.
+    let user_cached = state.entries[0].cache.as_ref().expect("user item cached");
+    assert_eq!(user_cached.version, state.entries[0].version);
+    let user_width_before = user_cached.width;
 
-    state.toggle_collapse_outputs();
-    for i in 0..40 {
-        state.apply_event(&RuntimeEvent::ToolOutputDelta {
-            call_id: "c1".to_string(),
-            stream: OutputStream::Stdout,
-            chunk: format!("scroll-line-{i}\n"),
-        });
-    }
-    term.draw(|f| ui::render(f, &mut state)).unwrap();
-    state.scroll_up(10);
-    term.draw(|f| ui::render(f, &mut state)).unwrap();
-    let scrolled_text = buffer_text(&term);
-    assert!(scrolled_text.contains("[SCROLL - End to follow]"));
-
-    state.apply_event(&RuntimeEvent::ToolCallFinished {
+    // Appending delta to command entry bumps only the command item's version, not user's.
+    let user_ver_before = state.entries[0].version;
+    let cmd_ver_before = state.entries[2].version;
+    state.apply_event(&RuntimeEvent::ToolOutputDelta {
         call_id: "c1".to_string(),
-        tool_name: "bash".to_string(),
-        result: ToolResult::bash("", 0, None, 0, 0),
+        stream: OutputStream::Stdout,
+        chunk: "more output\n".to_string(),
     });
-    state.apply_event(&RuntimeEvent::TurnFinished {
-        status: SessionStatus::Submitted,
-        summary: "done".to_string(),
-    });
-    state.phase = RunPhase::Finished(SessionStatus::Submitted);
+    assert_eq!(state.entries[0].version, user_ver_before);
+    assert_ne!(state.entries[2].version, cmd_ver_before);
+
+    // Toggle reasoning hides thinking block.
+    state.toggle_reasoning();
+    term.draw(|f| ui::render(f, &mut state)).unwrap();
+    let hidden_think_text = buffer_text(&term);
+    assert!(hidden_think_text.contains("[NO THINK]"));
+    assert!(hidden_think_text.contains("thinking hidden"));
+
+    // Degraded env health updates header badge.
+    state.apply_event(&RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded {
+        source: FlakeSource::Project,
+        flake_path: "/workspace/flake.nix".to_string(),
+        error: "boom".to_string(),
+    }));
+    term.draw(|f| ui::render(f, &mut state)).unwrap();
+    let degraded_text = buffer_text(&term);
+    assert!(degraded_text.contains("nix:degraded"));
+
+    // Resizing invalidates cache width.
     let mut narrow = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    state.phase = RunPhase::Finished(SessionStatus::Submitted);
     narrow.draw(|f| ui::render(f, &mut state)).unwrap();
-    let narrow_text = buffer_text(&narrow);
-    assert!(narrow_text.contains("SUBMITTED"));
+    let user_width_after = state.entries[0].cache.as_ref().unwrap().width;
+    assert_ne!(user_width_before, user_width_after);
+    assert!(buffer_text(&narrow).contains("SUBMITTED"));
 }

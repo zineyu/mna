@@ -1,3 +1,4 @@
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::env::{EnvHealth, OutputStream};
@@ -5,7 +6,8 @@ use crate::message::{ToolCall, ToolResult};
 use crate::metrics::SessionMetrics;
 use crate::session::SessionStatus;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
     TurnStarted,
     ModelRequestStarted {

@@ -29,6 +29,10 @@
 
             nativeCheckInputs = [ pkgs.git ];
 
+            postInstall = ''
+              ln -s mini-nix-agent $out/bin/mna
+            '';
+
             meta = with pkgs.lib; {
               description = "Minimal SWE agent using Nix as the default shell execution environment";
               mainProgram = "mini-nix-agent";

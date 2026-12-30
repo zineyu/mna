@@ -4,15 +4,16 @@ use owo_colors::OwoColorize;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::cli::OutputFormat;
 use crate::core::{EnvHealth, OutputStream, RuntimeEvent, ToolMetadata};
 
 pub struct CliEventRenderer {
-    interactive: bool,
+    format: OutputFormat,
 }
 
 impl CliEventRenderer {
-    pub fn new(interactive: bool) -> Self {
-        Self { interactive }
+    pub fn new(format: OutputFormat) -> Self {
+        Self { format }
     }
 
     pub async fn run(self, mut rx: UnboundedReceiver<RuntimeEvent>) {
@@ -20,62 +21,78 @@ impl CliEventRenderer {
         let mut tool_streamed = false;
 
         while let Some(event) = rx.recv().await {
-            if !self.interactive {
+            if self.format == OutputFormat::Jsonl {
+                if let Ok(line) = serde_json::to_string(&event) {
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
                 continue;
             }
-            handle_event(&event, &mut assistant_streamed, &mut tool_streamed);
+            let color = self.format == OutputFormat::Pretty;
+            handle_text_event(&event, color, &mut assistant_streamed, &mut tool_streamed);
         }
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn handle_event(event: &RuntimeEvent, assistant_streamed: &mut bool, tool_streamed: &mut bool) {
+fn emit_assistant(event: &RuntimeEvent, color: bool, assistant_streamed: &mut bool) -> bool {
     match event {
         RuntimeEvent::AssistantTextDelta(chunk) => {
             if !*assistant_streamed {
-                println!("{}", "--- Agent ---".cyan().bold());
+                if color {
+                    println!("{}", "--- Agent ---".cyan().bold());
+                } else {
+                    println!("--- Agent ---");
+                }
                 *assistant_streamed = true;
             }
             let mut out = io::stdout().lock();
             let _ = out.write_all(chunk.as_bytes());
             let _ = out.flush();
+            true
         }
         RuntimeEvent::AssistantMessage { content, .. } => {
             let did_stream = std::mem::replace(assistant_streamed, false);
             if did_stream {
                 println!();
             } else if !content.is_empty() {
-                println!("{}", "--- Agent ---".cyan().bold());
+                if color {
+                    println!("{}", "--- Agent ---".cyan().bold());
+                } else {
+                    println!("--- Agent ---");
+                }
                 println!("{content}");
             }
+            true
         }
-        RuntimeEvent::ModelRetrying {
-            attempt,
-            delay_ms,
-            reason,
-        } => {
-            println!(
-                "{}",
-                format!("(retrying model request attempt {attempt} in {delay_ms}ms: {reason})")
-                    .yellow()
-            );
-        }
+        _ => false,
+    }
+}
+
+fn emit_tool(event: &RuntimeEvent, color: bool, tool_streamed: &mut bool) -> bool {
+    match event {
         RuntimeEvent::ToolCallStarted {
             tool_name,
             arguments,
             ..
         } => {
             *tool_streamed = false;
-            if tool_name == "bash" {
+            let header = if tool_name == "bash" {
                 let cmd = arguments
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let first_line = cmd.lines().next().unwrap_or(cmd);
-                println!("{}", format!("--- $ {first_line} ---").dimmed());
+                format!("--- $ {first_line} ---")
             } else {
-                println!("{}", format!("--- tool: {tool_name} ---").dimmed());
+                format!("--- tool: {tool_name} ---")
+            };
+            if color {
+                println!("{}", header.dimmed());
+            } else {
+                println!("{header}");
             }
+            true
         }
         RuntimeEvent::ToolOutputDelta { stream, chunk, .. } => {
             *tool_streamed = true;
@@ -91,6 +108,7 @@ fn handle_event(event: &RuntimeEvent, assistant_streamed: &mut bool, tool_stream
                     let _ = err.flush();
                 }
             }
+            true
         }
         RuntimeEvent::ToolCallFinished { result, .. } => {
             let did_stream = std::mem::replace(tool_streamed, false);
@@ -101,38 +119,85 @@ fn handle_event(event: &RuntimeEvent, assistant_streamed: &mut bool, tool_stream
             } = &result.metadata
             {
                 if let Some(warning) = env_warning {
-                    println!("{} {}", "Warning:".yellow().bold(), warning);
+                    if color {
+                        println!("{} {}", "Warning:".yellow().bold(), warning);
+                    } else {
+                        println!("Warning: {warning}");
+                    }
                 }
                 if !did_stream {
                     let body = result.output.trim_end();
                     if body.is_empty() {
-                        println!("{}", "<no output>".dimmed());
+                        if color {
+                            println!("{}", "<no output>".dimmed());
+                        } else {
+                            println!("<no output>");
+                        }
                     } else {
                         println!("{body}");
                     }
                 }
                 let footer = format!("--- Nix Shell (rc={exit_code}) ---");
-                if *exit_code == 0 {
-                    println!("{}", footer.green().bold());
+                if color {
+                    if *exit_code == 0 {
+                        println!("{}", footer.green().bold());
+                    } else {
+                        println!("{}", footer.red().bold());
+                    }
                 } else {
-                    println!("{}", footer.red().bold());
+                    println!("{footer}");
                 }
             } else if result.is_error && !result.output.is_empty() {
-                println!("{} {}", "Error:".red().bold(), result.output);
+                if color {
+                    println!("{} {}", "Error:".red().bold(), result.output);
+                } else {
+                    println!("Error: {}", result.output);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_text_event(
+    event: &RuntimeEvent,
+    color: bool,
+    assistant_streamed: &mut bool,
+    tool_streamed: &mut bool,
+) {
+    if emit_assistant(event, color, assistant_streamed) || emit_tool(event, color, tool_streamed) {
+        return;
+    }
+    match event {
+        RuntimeEvent::ModelRetrying {
+            attempt,
+            delay_ms,
+            reason,
+        } => {
+            let msg =
+                format!("(retrying model request attempt {attempt} in {delay_ms}ms: {reason})");
+            if color {
+                println!("{}", msg.yellow());
+            } else {
+                println!("{msg}");
             }
         }
         RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded { error, .. }) => {
-            println!("{}", "--- Nix Environment Build Failed ---".red().bold());
+            if color {
+                println!("{}", "--- Nix Environment Build Failed ---".red().bold());
+            } else {
+                println!("--- Nix Environment Build Failed ---");
+            }
             println!("{error}");
         }
         RuntimeEvent::Warning(msg) => {
-            println!("{} {}", "Warning:".yellow().bold(), msg);
+            if color {
+                println!("{} {}", "Warning:".yellow().bold(), msg);
+            } else {
+                println!("Warning: {msg}");
+            }
         }
-        RuntimeEvent::TurnStarted
-        | RuntimeEvent::ModelRequestStarted { .. }
-        | RuntimeEvent::AssistantReasoningDelta(_)
-        | RuntimeEvent::EnvHealthChanged(EnvHealth::Healthy | EnvHealth::Materializing)
-        | RuntimeEvent::MetricsUpdated(_)
-        | RuntimeEvent::TurnFinished { .. } => {}
+        _ => {}
     }
 }

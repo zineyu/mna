@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use ratatui::text::Line;
 use serde_json::Value;
 
 use crate::core::{
@@ -96,9 +97,16 @@ pub struct OutputLine {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AssistantEntry {
+    pub content: String,
+    pub reasoning: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandEntry {
     pub call_id: Option<String>,
+    pub tool_name: String,
     pub command: String,
     pub lines: Vec<OutputLine>,
     pub partial: Option<OutputLine>,
@@ -110,9 +118,14 @@ pub struct CommandEntry {
 }
 
 impl CommandEntry {
-    pub fn new(call_id: Option<String>, command: impl Into<String>) -> Self {
+    pub fn new(
+        call_id: Option<String>,
+        tool_name: impl Into<String>,
+        command: impl Into<String>,
+    ) -> Self {
         Self {
             call_id,
+            tool_name: tool_name.into(),
             command: sanitize_terminal_text(&command.into()),
             lines: Vec::new(),
             partial: None,
@@ -212,7 +225,7 @@ pub enum TimelineEntry {
         text: String,
     },
     User(String),
-    Assistant(String),
+    Assistant(AssistantEntry),
     Command(CommandEntry),
     EnvError(String),
     Finished {
@@ -221,20 +234,62 @@ pub enum TimelineEntry {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedRender {
+    pub width: usize,
+    pub collapsed: bool,
+    pub show_reasoning: bool,
+    pub version: u64,
+    pub lines: Vec<Line<'static>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimelineItem {
+    pub entry: TimelineEntry,
+    pub version: u64,
+    pub cache: Option<CachedRender>,
+}
+
+impl TimelineItem {
+    pub fn new(entry: TimelineEntry) -> Self {
+        Self {
+            entry,
+            version: 0,
+            cache: None,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn cache_matches(&self, width: usize, collapsed: bool, show_reasoning: bool) -> bool {
+        self.cache.as_ref().is_some_and(|c| {
+            c.width == width
+                && c.collapsed == collapsed
+                && c.show_reasoning == show_reasoning
+                && c.version == self.version
+        })
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub struct TuiState {
     pub env_info: EnvSnapshot,
+    pub env_health: EnvHealth,
     pub stats: SessionMetrics,
     pub step_limit: usize,
     pub cost_limit: f64,
     pub session_id: Option<String>,
     pub phase: RunPhase,
-    pub entries: Vec<TimelineEntry>,
+    pub entries: Vec<TimelineItem>,
     pub input: InputState,
     pub scroll_offset: usize,
     pub follow: bool,
     pub total_visual_lines: usize,
     pub viewport_height: usize,
     pub collapse_outputs: bool,
+    pub show_reasoning: bool,
     pub spinner_idx: usize,
     pub status_hint: Option<String>,
     assistant_streaming: bool,
@@ -250,6 +305,7 @@ impl TuiState {
     ) -> Self {
         Self {
             env_info,
+            env_health: EnvHealth::Healthy,
             stats: SessionMetrics {
                 provider,
                 model_name,
@@ -266,6 +322,7 @@ impl TuiState {
             total_visual_lines: 0,
             viewport_height: 0,
             collapse_outputs: false,
+            show_reasoning: true,
             spinner_idx: 0,
             status_hint: None,
             assistant_streaming: false,
@@ -273,49 +330,106 @@ impl TuiState {
     }
 
     pub fn push_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
-        self.entries.push(TimelineEntry::Notice {
+        self.entries.push(TimelineItem::new(TimelineEntry::Notice {
             kind,
             text: sanitize_terminal_text(&text.into()),
-        });
+        }));
     }
 
     pub fn push_user_message(&mut self, text: impl Into<String>) {
+        self.entries.push(TimelineItem::new(TimelineEntry::User(
+            sanitize_terminal_text(&text.into()),
+        )));
+    }
+
+    fn find_command_mut(&mut self, call_id: &str) -> Option<&mut TimelineItem> {
         self.entries
-            .push(TimelineEntry::User(sanitize_terminal_text(&text.into())));
+            .iter_mut()
+            .rev()
+            .find(|item| match &item.entry {
+                TimelineEntry::Command(cmd) => cmd.call_id.as_deref() == Some(call_id),
+                _ => false,
+            })
     }
 
-    fn find_command_mut(&mut self, call_id: &str) -> Option<&mut CommandEntry> {
-        self.entries.iter_mut().rev().find_map(|entry| match entry {
-            TimelineEntry::Command(cmd) if cmd.call_id.as_deref() == Some(call_id) => Some(cmd),
-            _ => None,
-        })
+    fn ensure_streaming_assistant(&mut self) -> &mut TimelineItem {
+        if self.assistant_streaming
+            && matches!(
+                self.entries.last().map(|i| &i.entry),
+                Some(TimelineEntry::Assistant(_))
+            )
+        {
+            return self.entries.last_mut().expect("checked last");
+        }
+        self.assistant_streaming = true;
+        self.entries
+            .push(TimelineItem::new(TimelineEntry::Assistant(
+                AssistantEntry::default(),
+            )));
+        self.entries.last_mut().expect("just pushed")
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn apply_event(&mut self, event: &RuntimeEvent) {
         match event {
+            RuntimeEvent::AssistantReasoningDelta(chunk) => {
+                let cleaned = sanitize_terminal_text(chunk);
+                if cleaned.is_empty() {
+                    return;
+                }
+                let item = self.ensure_streaming_assistant();
+                if let TimelineEntry::Assistant(entry) = &mut item.entry {
+                    entry.reasoning.push_str(&cleaned);
+                    item.touch();
+                }
+            }
             RuntimeEvent::AssistantTextDelta(chunk) => {
                 let cleaned = sanitize_terminal_text(chunk);
                 if cleaned.is_empty() {
                     return;
                 }
-                if self.assistant_streaming {
-                    if let Some(TimelineEntry::Assistant(buf)) = self.entries.last_mut() {
-                        buf.push_str(&cleaned);
-                        return;
-                    }
+                let item = self.ensure_streaming_assistant();
+                if let TimelineEntry::Assistant(entry) = &mut item.entry {
+                    entry.content.push_str(&cleaned);
+                    item.touch();
                 }
-                self.assistant_streaming = true;
-                self.entries.push(TimelineEntry::Assistant(cleaned));
             }
             RuntimeEvent::AssistantMessage {
                 content,
+                reasoning,
                 tool_calls,
-                ..
             } => {
                 let was_streaming = std::mem::replace(&mut self.assistant_streaming, false);
-                if !was_streaming && (!content.is_empty() || tool_calls.is_empty()) {
+                if was_streaming {
+                    if let Some(item) = self.entries.last_mut() {
+                        if let TimelineEntry::Assistant(entry) = &mut item.entry {
+                            let mut changed = false;
+                            if entry.content.is_empty() && !content.is_empty() {
+                                entry.content = sanitize_terminal_text(content);
+                                changed = true;
+                            }
+                            if entry.reasoning.is_empty() {
+                                if let Some(rc) = reasoning.as_deref().filter(|s| !s.is_empty()) {
+                                    entry.reasoning = sanitize_terminal_text(rc);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                item.touch();
+                            }
+                        }
+                    }
+                } else if !content.is_empty() || reasoning.is_some() || tool_calls.is_empty() {
                     self.entries
-                        .push(TimelineEntry::Assistant(sanitize_terminal_text(content)));
+                        .push(TimelineItem::new(TimelineEntry::Assistant(
+                            AssistantEntry {
+                                content: sanitize_terminal_text(content),
+                                reasoning: reasoning
+                                    .as_deref()
+                                    .map(sanitize_terminal_text)
+                                    .unwrap_or_default(),
+                            },
+                        )));
                 }
             }
             RuntimeEvent::ModelRetrying {
@@ -340,11 +454,10 @@ impl TuiState {
                         .unwrap_or("")
                         .to_string()
                 } else {
-                    format!("[{tool_name}] {arguments}")
+                    arguments.to_string()
                 };
-                self.entries.push(TimelineEntry::Command(CommandEntry::new(
-                    Some(call_id.clone()),
-                    label,
+                self.entries.push(TimelineItem::new(TimelineEntry::Command(
+                    CommandEntry::new(Some(call_id.clone()), tool_name.clone(), label),
                 )));
             }
             RuntimeEvent::ToolOutputDelta {
@@ -352,21 +465,31 @@ impl TuiState {
                 stream,
                 chunk,
             } => {
-                if let Some(cmd) = self.find_command_mut(call_id) {
-                    cmd.streamed = true;
-                    cmd.append_chunk(*stream, chunk);
+                if let Some(item) = self.find_command_mut(call_id) {
+                    if let TimelineEntry::Command(cmd) = &mut item.entry {
+                        cmd.streamed = true;
+                        cmd.append_chunk(*stream, chunk);
+                        item.touch();
+                    }
                 }
             }
             RuntimeEvent::ToolCallFinished {
                 call_id, result, ..
             } => {
-                if let Some(cmd) = self.find_command_mut(call_id) {
-                    cmd.finish(result);
+                if let Some(item) = self.find_command_mut(call_id) {
+                    if let TimelineEntry::Command(cmd) = &mut item.entry {
+                        cmd.finish(result);
+                        item.touch();
+                    }
                 }
             }
-            RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded { error, .. }) => {
-                self.entries
-                    .push(TimelineEntry::EnvError(sanitize_terminal_text(error)));
+            RuntimeEvent::EnvHealthChanged(health) => {
+                self.env_health = health.clone();
+                if let EnvHealth::Degraded { error, .. } = health {
+                    self.entries.push(TimelineItem::new(TimelineEntry::EnvError(
+                        sanitize_terminal_text(error),
+                    )));
+                }
             }
             RuntimeEvent::MetricsUpdated(metrics) => {
                 self.stats = metrics.clone();
@@ -376,15 +499,13 @@ impl TuiState {
             }
             RuntimeEvent::TurnFinished { status, summary } => {
                 self.assistant_streaming = false;
-                self.entries.push(TimelineEntry::Finished {
-                    status: *status,
-                    result: sanitize_terminal_text(summary),
-                });
+                self.entries
+                    .push(TimelineItem::new(TimelineEntry::Finished {
+                        status: *status,
+                        result: sanitize_terminal_text(summary),
+                    }));
             }
-            RuntimeEvent::TurnStarted
-            | RuntimeEvent::ModelRequestStarted { .. }
-            | RuntimeEvent::AssistantReasoningDelta(_)
-            | RuntimeEvent::EnvHealthChanged(EnvHealth::Healthy | EnvHealth::Materializing) => {}
+            RuntimeEvent::TurnStarted | RuntimeEvent::ModelRequestStarted { .. } => {}
         }
     }
 
@@ -397,17 +518,27 @@ impl TuiState {
             match msg {
                 Message::System { .. } => {}
                 Message::User { content, .. } => {
-                    self.entries
-                        .push(TimelineEntry::User(sanitize_terminal_text(content)));
+                    self.entries.push(TimelineItem::new(TimelineEntry::User(
+                        sanitize_terminal_text(content),
+                    )));
                 }
                 Message::Assistant {
                     content,
+                    reasoning,
                     tool_calls,
                     ..
                 } => {
-                    if !content.is_empty() {
+                    if !content.is_empty() || reasoning.is_some() {
                         self.entries
-                            .push(TimelineEntry::Assistant(sanitize_terminal_text(content)));
+                            .push(TimelineItem::new(TimelineEntry::Assistant(
+                                AssistantEntry {
+                                    content: sanitize_terminal_text(content),
+                                    reasoning: reasoning
+                                        .as_deref()
+                                        .map(sanitize_terminal_text)
+                                        .unwrap_or_default(),
+                                },
+                            )));
                     }
                     for tc in tool_calls {
                         if tc.name == "bash" {
@@ -417,9 +548,8 @@ impl TuiState {
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             let idx = self.entries.len();
-                            self.entries.push(TimelineEntry::Command(CommandEntry::new(
-                                Some(tc.id.clone()),
-                                cmd,
+                            self.entries.push(TimelineItem::new(TimelineEntry::Command(
+                                CommandEntry::new(Some(tc.id.clone()), "bash", cmd),
                             )));
                             pending_calls.insert(tc.id.clone(), idx);
                         }
@@ -429,8 +559,11 @@ impl TuiState {
                     call_id, result, ..
                 } => {
                     if let Some(idx) = pending_calls.remove(call_id) {
-                        if let Some(TimelineEntry::Command(entry)) = self.entries.get_mut(idx) {
-                            entry.finish(result);
+                        if let Some(item) = self.entries.get_mut(idx) {
+                            if let TimelineEntry::Command(entry) = &mut item.entry {
+                                entry.finish(result);
+                                item.touch();
+                            }
                         }
                     }
                 }
@@ -492,6 +625,10 @@ impl TuiState {
 
     pub fn toggle_collapse_outputs(&mut self) {
         self.collapse_outputs = !self.collapse_outputs;
+    }
+
+    pub fn toggle_reasoning(&mut self) {
+        self.show_reasoning = !self.show_reasoning;
     }
 
     pub fn tick_spinner(&mut self) {

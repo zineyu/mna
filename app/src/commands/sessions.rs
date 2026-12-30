@@ -4,18 +4,29 @@ use owo_colors::OwoColorize;
 use crate::cli::{SessionsArgs, SessionsSubcommand};
 use crate::commands::resolve_db_path;
 use crate::core::{Message, SessionStore};
-use crate::store::SqliteStore;
+use crate::env::detect_project_root;
+use crate::store::{export_session_json, SqliteStore};
 
+#[allow(clippy::too_many_lines)]
 pub async fn execute(args: SessionsArgs) -> Result<i32> {
     match args.command {
         SessionsSubcommand::List {
             db,
             agent_dir,
+            all,
             limit,
         } => {
             let db_path = resolve_db_path(db, agent_dir.as_deref());
             let store = SqliteStore::open(&db_path)?;
-            let sessions = store.list_sessions(None, limit).await?;
+            let project_filter = if all {
+                None
+            } else {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                Some(detect_project_root(&cwd).0.display().to_string())
+            };
+            let sessions = store
+                .list_sessions(project_filter.as_deref(), limit)
+                .await?;
             if sessions.is_empty() {
                 println!("No sessions found in {}", db_path.display());
                 return Ok(0);
@@ -95,6 +106,30 @@ pub async fn execute(args: SessionsArgs) -> Result<i32> {
                 }
             }
             Ok(0)
+        }
+        SessionsSubcommand::Export {
+            id,
+            output,
+            db,
+            agent_dir,
+        } => {
+            let db_path = resolve_db_path(db, agent_dir.as_deref());
+            let store = SqliteStore::open(&db_path)?;
+            let record = store.load_session(&id).await?;
+            let saved = export_session_json(&output, &record)?;
+            println!("Exported session '{}' to {}", id, saved.display());
+            Ok(0)
+        }
+        SessionsSubcommand::Delete { id, db, agent_dir } => {
+            let db_path = resolve_db_path(db, agent_dir.as_deref());
+            let store = SqliteStore::open(&db_path)?;
+            if store.delete_session(&id).await? {
+                println!("Deleted session '{id}'");
+                Ok(0)
+            } else {
+                eprintln!("Session not found: {id}");
+                Ok(1)
+            }
         }
     }
 }

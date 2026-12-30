@@ -7,7 +7,7 @@ use mini_nix_agent::agent::{
     prepare_model_messages, AgentConfig, AgentEngine, ContextConfig, SessionBudget,
     SessionController, ToolRegistry, TurnBudget,
 };
-use mini_nix_agent::cli::{Cli, Commands};
+use mini_nix_agent::cli::{Cli, Commands, EnvSubcommand, OutputFormat, SessionsSubcommand};
 use mini_nix_agent::core::{
     CancellationToken, CostRates, EnvSnapshot, FlakeSource, MemorySessionStore, Message,
     SessionStatus, SessionStore, TokenUsage, ToolCall, ToolResult,
@@ -458,25 +458,30 @@ async fn agent_truncates_long_output_and_rejects_plain_text() {
 }
 
 #[test]
-fn cli_allows_no_interactive_without_yolo_and_rejects_removed_flags() {
-    let parsed = Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--no-interactive"])
-        .expect("--no-interactive should parse without --yolo");
+fn cli_parses_new_subcommands_and_rejects_removed_flags() {
+    let parsed = Cli::try_parse_from(["mini-nix-agent", "run", "hi", "--format", "jsonl"])
+        .expect("run with positional task and --format should parse");
     match parsed.command {
-        Commands::Run(args) => {
-            assert!(args.no_interactive);
+        Some(Commands::Run(args)) => {
+            assert_eq!(args.format, Some(OutputFormat::Jsonl));
             assert_eq!(args.task.as_deref(), Some("hi"));
         }
         other => panic!("expected Run command, got {other:?}"),
     }
 
-    assert!(Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--yolo"]).is_err());
-    assert!(Cli::try_parse_from([
-        "mini-nix-agent",
-        "run",
-        "-t",
-        "hi",
-        "--keep-recent-observations",
-        "4"
-    ])
-    .is_err());
+    let env_clean = Cli::try_parse_from(["mini-nix-agent", "env", "clean"]).unwrap();
+    assert!(matches!(
+        env_clean.command,
+        Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Clean { .. })
+    ));
+
+    let sess_del = Cli::try_parse_from(["mini-nix-agent", "sessions", "delete", "s-1"]).unwrap();
+    assert!(matches!(
+        sess_del.command,
+        Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::Delete { .. })
+    ));
+
+    assert!(Cli::try_parse_from(["mini-nix-agent", "run", "hi", "--yolo"]).is_err());
+    assert!(Cli::try_parse_from(["mini-nix-agent", "run", "hi", "--tui"]).is_err());
+    assert!(Cli::try_parse_from(["mini-nix-agent", "shell-init"]).is_err());
 }

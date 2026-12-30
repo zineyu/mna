@@ -8,8 +8,10 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::core::{OutputStream, SessionStatus};
-use crate::tui::state::{CommandEntry, NoticeKind, RunPhase, TimelineEntry, TuiState};
+use crate::core::{EnvHealth, OutputStream, SessionStatus};
+use crate::tui::state::{
+    AssistantEntry, CachedRender, CommandEntry, NoticeKind, RunPhase, TimelineEntry, TuiState,
+};
 
 const MIN_INPUT_HEIGHT: u16 = 3;
 const MAX_INPUT_HEIGHT: u16 = 6;
@@ -34,6 +36,25 @@ pub fn render(frame: &mut Frame, state: &mut TuiState) {
     render_footer(frame, chunks[3], state);
 }
 
+fn nix_badge(state: &TuiState) -> Span<'static> {
+    let base = if state.env_info.nix_pure {
+        "nix:pure"
+    } else {
+        "nix"
+    };
+    match &state.env_health {
+        EnvHealth::Healthy => Span::raw(format!("({base})")),
+        EnvHealth::Materializing => Span::styled(
+            format!("({base}:building)"),
+            Style::default().fg(Color::Cyan),
+        ),
+        EnvHealth::Degraded { .. } => Span::styled(
+            format!("({base}:degraded)"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+    }
+}
+
 fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     let (badge, badge_style) = phase_badge(state);
     let project_name = Path::new(&state.env_info.project_root)
@@ -41,11 +62,6 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.env_info.project_root);
-    let nix_mode = if state.env_info.nix_pure {
-        "nix:pure"
-    } else {
-        "nix"
-    };
     let steps = if state.step_limit > 0 {
         format!("{}/{}", state.stats.n_calls, state.step_limit)
     } else {
@@ -78,7 +94,9 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         ),
         Span::raw(format!(" │ step:{steps} │ {tokens} │ {cost} │ ")),
         Span::styled(project_name.to_string(), Style::default().fg(Color::Yellow)),
-        Span::raw(format!(" ({nix_mode}) │ id:{session}")),
+        Span::raw(" "),
+        nix_badge(state),
+        Span::raw(format!(" │ id:{session}")),
     ]);
 
     let block = Block::default()
@@ -123,6 +141,9 @@ fn render_timeline(frame: &mut Frame, area: Rect, state: &mut TuiState) {
     if state.collapse_outputs {
         title.push_str("[COLLAPSED] ");
     }
+    if !state.show_reasoning {
+        title.push_str("[NO THINK] ");
+    }
     if !state.follow {
         title.push_str("[SCROLL - End to follow] ");
     }
@@ -138,15 +159,73 @@ fn render_timeline(frame: &mut Frame, area: Rect, state: &mut TuiState) {
         return;
     }
 
-    let logical = build_timeline_lines(state);
-    let wrapped = wrap_lines(logical, usize::from(inner.width));
+    let inner_width = usize::from(inner.width);
     let viewport_height = usize::from(inner.height);
-    let total_lines = wrapped.len();
-    state.sync_scroll_metrics(total_lines, viewport_height);
 
+    if state.entries.is_empty() {
+        let placeholder = vec![
+            Line::from(Span::styled(
+                "Ready. Type a task below and press Enter to start.",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            )),
+            Line::from(Span::styled(
+                "Commands: /help  /status  /clear  /continue  /quit",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        state.sync_scroll_metrics(placeholder.len(), viewport_height);
+        frame.render_widget(Paragraph::new(placeholder), inner);
+        return;
+    }
+
+    let collapsed = state.collapse_outputs;
+    let show_reasoning = state.show_reasoning;
+    let mut total_lines = 0usize;
+
+    for item in &mut state.entries {
+        if !item.cache_matches(inner_width, collapsed, show_reasoning) {
+            let mut logical = build_entry_lines(&item.entry, collapsed, show_reasoning);
+            logical.push(Line::default());
+            let wrapped = wrap_lines(logical, inner_width);
+            item.cache = Some(CachedRender {
+                width: inner_width,
+                collapsed,
+                show_reasoning,
+                version: item.version,
+                lines: wrapped,
+            });
+        }
+        if let Some(cached) = &item.cache {
+            total_lines += cached.lines.len();
+        }
+    }
+
+    state.sync_scroll_metrics(total_lines, viewport_height);
     let start = state.scroll_offset.min(total_lines);
     let end = (start + viewport_height).min(total_lines);
-    let visible: Vec<Line<'static>> = wrapped[start..end].to_vec();
+
+    let mut visible = Vec::with_capacity(end.saturating_sub(start));
+    let mut cursor = 0usize;
+    for item in &state.entries {
+        let Some(cached) = &item.cache else {
+            continue;
+        };
+        let len = cached.lines.len();
+        let item_end = cursor + len;
+        if item_end <= start {
+            cursor = item_end;
+            continue;
+        }
+        if cursor >= end {
+            break;
+        }
+        let slice_start = start.saturating_sub(cursor);
+        let slice_end = (end - cursor).min(len);
+        visible.extend_from_slice(&cached.lines[slice_start..slice_end]);
+        cursor = item_end;
+    }
 
     frame.render_widget(Paragraph::new(visible), inner);
 
@@ -164,55 +243,67 @@ fn render_timeline(frame: &mut Frame, area: Rect, state: &mut TuiState) {
     }
 }
 
-fn build_timeline_lines(state: &TuiState) -> Vec<Line<'static>> {
-    if state.entries.is_empty() {
-        return vec![
-            Line::from(Span::styled(
-                "Ready. Type a task below and press Enter to start.",
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            )),
-            Line::from(Span::styled(
-                "Commands: /help  /status  /clear  /continue  /quit",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-    }
-
+fn build_entry_lines(
+    entry: &TimelineEntry,
+    collapse_outputs: bool,
+    show_reasoning: bool,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    for entry in &state.entries {
-        match entry {
-            TimelineEntry::Notice { kind, text } => push_notice_lines(&mut lines, *kind, text),
-            TimelineEntry::User(text) => push_role_block(&mut lines, "You", Color::Blue, text),
-            TimelineEntry::Assistant(text) => {
-                push_role_block(&mut lines, "Agent", Color::Cyan, text);
-            }
-            TimelineEntry::Command(cmd) => {
-                push_command_lines(&mut lines, cmd, state.collapse_outputs);
-            }
-            TimelineEntry::EnvError(err) => {
-                push_role_block(&mut lines, "Nix Environment Error", Color::Red, err);
-            }
-            TimelineEntry::Finished { status, result } => {
-                let color = match status {
-                    SessionStatus::Submitted => Color::Green,
-                    SessionStatus::LimitsExceeded | SessionStatus::Cancelled => Color::Yellow,
-                    SessionStatus::Error => Color::Red,
-                    SessionStatus::Running => Color::Cyan,
-                };
-                let header = format!("=== Finished ({}) ===", status.as_str());
-                let body = if result.is_empty() {
-                    "<empty>"
-                } else {
-                    result.as_str()
-                };
-                push_role_block(&mut lines, &header, color, body);
-            }
+    match entry {
+        TimelineEntry::Notice { kind, text } => push_notice_lines(&mut lines, *kind, text),
+        TimelineEntry::User(text) => push_role_block(&mut lines, "You", Color::Blue, text),
+        TimelineEntry::Assistant(assistant) => {
+            push_assistant_lines(&mut lines, assistant, show_reasoning);
         }
-        lines.push(Line::default());
+        TimelineEntry::Command(cmd) => {
+            push_command_lines(&mut lines, cmd, collapse_outputs);
+        }
+        TimelineEntry::EnvError(err) => {
+            push_role_block(&mut lines, "Nix Environment Error", Color::Red, err);
+        }
+        TimelineEntry::Finished { status, result } => {
+            let color = match status {
+                SessionStatus::Submitted => Color::Green,
+                SessionStatus::LimitsExceeded | SessionStatus::Cancelled => Color::Yellow,
+                SessionStatus::Error => Color::Red,
+                SessionStatus::Running => Color::Cyan,
+            };
+            let header = format!("=== Finished ({status}) ===");
+            let body = if result.is_empty() {
+                "<empty>"
+            } else {
+                result.as_str()
+            };
+            push_role_block(&mut lines, &header, color, body);
+        }
     }
     lines
+}
+
+fn push_assistant_lines(
+    lines: &mut Vec<Line<'static>>,
+    entry: &AssistantEntry,
+    show_reasoning: bool,
+) {
+    if !entry.reasoning.is_empty() {
+        if show_reasoning {
+            let think_style = Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC);
+            lines.push(Line::from(Span::styled("── Thinking ──", think_style)));
+            for row in entry.reasoning.split('\n') {
+                lines.push(Line::from(Span::styled(format!("  {row}"), think_style)));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  (thinking hidden, Ctrl+R to show)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    if !entry.content.is_empty() || entry.reasoning.is_empty() {
+        push_role_block(lines, "Agent", Color::Cyan, &entry.content);
+    }
 }
 
 fn push_notice_lines(lines: &mut Vec<Line<'static>>, kind: NoticeKind, text: &str) {
@@ -264,10 +355,15 @@ fn push_command_lines(lines: &mut Vec<Line<'static>>, cmd: &CommandEntry, collap
         Span::styled(" [running]", Style::default().fg(Color::Yellow))
     };
 
+    let prefix = if cmd.tool_name == "bash" {
+        "$ ".to_string()
+    } else {
+        format!("[{}] ", cmd.tool_name)
+    };
     let first_line = cmd.command.split('\n').next().unwrap_or("");
     let mut header_spans = vec![
         Span::styled(
-            "$ ",
+            prefix,
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
@@ -382,9 +478,9 @@ fn render_input(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
     let hints = if state.phase.is_busy() {
-        "Esc / Ctrl+C: Cancel | PgUp/PgDn: Scroll | Ctrl+O: Fold output | Ctrl+L: Follow"
+        "Esc / Ctrl+C: Cancel | PgUp/PgDn: Scroll | Ctrl+O: Fold output | Ctrl+R: Reasoning | Ctrl+L: Follow"
     } else {
-        "Enter: Send | Shift+Enter: Newline | PgUp/PgDn: Scroll | Ctrl+O: Fold output | Ctrl+L: Follow | /help | Ctrl+C: Quit"
+        "Enter: Send | Shift+Enter: Newline | PgUp/PgDn: Scroll | Ctrl+O: Fold output | Ctrl+R: Reasoning | Ctrl+L: Follow | /help | Ctrl+C: Quit"
     };
     let text = match state.status_hint.as_deref() {
         Some(status) if !status.is_empty() => format!(" {status}  │  {hints}"),

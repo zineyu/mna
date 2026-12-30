@@ -1,18 +1,18 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use crate::agent::{AgentEngine, ResumeTarget, SessionController, ToolRegistry, TurnOutcome};
 use crate::cli::TuiArgs;
 use crate::commands::resolve_db_path;
+use crate::config::{load_config_for_nix_args, resolve_run_config};
 use crate::core::{
     default_cost_rates, CancellationToken, MemorySessionStore, RuntimeEvent, SessionStatus,
     SessionStore,
@@ -31,8 +32,8 @@ use crate::store::{export_session_json, import_session_json, SqliteStore};
 use crate::tui::state::{NoticeKind, RunPhase, TuiState};
 use crate::tui::ui;
 
-const INPUT_POLL_MS: u64 = 50;
 const SPINNER_TICK_MS: u64 = 100;
+static PANIC_HOOK_ONCE: Once = Once::new();
 
 struct TerminalGuard;
 
@@ -49,11 +50,13 @@ impl TerminalGuard {
             return Err(err.into());
         }
 
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore_terminal();
-            prev_hook(info);
-        }));
+        PANIC_HOOK_ONCE.call_once(|| {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_terminal();
+                prev_hook(info);
+            }));
+        });
 
         Ok(Self)
     }
@@ -74,35 +77,6 @@ fn restore_terminal() {
         LeaveAlternateScreen,
         crossterm::cursor::Show
     );
-}
-
-fn spawn_input_reader() -> (
-    Arc<AtomicBool>,
-    UnboundedReceiver<Event>,
-    std::thread::JoinHandle<()>,
-) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop);
-    let (tx, rx) = mpsc::unbounded_channel();
-
-    let handle = std::thread::spawn(move || {
-        while !stop_flag.load(Ordering::Relaxed) {
-            match event::poll(Duration::from_millis(INPUT_POLL_MS)) {
-                Ok(true) => match event::read() {
-                    Ok(ev) => {
-                        if tx.send(ev).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                },
-                Ok(false) => {}
-                Err(_) => break,
-            }
-        }
-    });
-
-    (stop, rx, handle)
 }
 
 struct ActiveRun {
@@ -189,6 +163,17 @@ impl SessionCtx {
         self.controller = Some(controller);
     }
 
+    async fn shutdown_active(&mut self, state: &mut TuiState) {
+        if let Some(mut active) = self.active.take() {
+            active.cancel.cancel();
+            if let Ok(Ok((controller, outcome))) =
+                tokio::time::timeout(Duration::from_secs(2), &mut active.handle).await
+            {
+                self.finish_active(controller, outcome, state);
+            }
+        }
+    }
+
     fn export_session_if_requested(&self) {
         let Some(out_path) = &self.output_path else {
             return;
@@ -213,15 +198,17 @@ impl SessionCtx {
 pub async fn execute(args: TuiArgs) -> Result<i32> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(anyhow!(
-            "TUI requires an interactive terminal (TTY); use `mini-nix-agent run --no-interactive` instead"
+            "TUI requires an interactive terminal (TTY); use `mini-nix-agent run <TASK>` instead"
         ));
     }
 
     let common = &args.common;
-    let model_cfg = common.to_model_config();
-    let agent_cfg = common.to_agent_config();
+    let file_cfg = load_config_for_nix_args(&common.nix)?;
+    let resolved = resolve_run_config(&file_cfg, common);
+    let model_cfg = resolved.model;
+    let agent_cfg = resolved.agent;
 
-    let env_impl = NixEnvironment::new(common.nix.to_config());
+    let env_impl = NixEnvironment::new(resolved.nix);
     env_impl.ensure_and_resolve(None)?;
     let env_info = env_impl.env_snapshot();
     let env: Arc<dyn Environment> = Arc::new(env_impl);
@@ -241,17 +228,16 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
         agent_cfg.session_budget.max_cost_usd.unwrap_or(0.0),
     );
 
-    if agent_cfg.session_budget.max_cost_usd.is_some()
-        && agent_cfg.cost_rates.is_none()
-        && default_cost_rates(&model_cfg.model_name).is_none()
-    {
-        state.push_notice(
-            NoticeKind::Warning,
-            format!(
-                "--cost-limit is ${:.2} but model '{}' has no default pricing; pass --input-cost-per-million/--output-cost-per-million to enforce cost limits",
-                common.cost_limit, model_cfg.model_name
-            ),
-        );
+    if let Some(limit) = agent_cfg.session_budget.max_cost_usd {
+        if agent_cfg.cost_rates.is_none() && default_cost_rates(&model_cfg.model_name).is_none() {
+            state.push_notice(
+                NoticeKind::Warning,
+                format!(
+                    "Cost limit is ${limit:.2} but model '{}' has no default pricing; pass --input-cost-per-million/--output-cost-per-million to enforce cost limits",
+                    model_cfg.model_name
+                ),
+            );
+        }
     }
 
     let model = create_model(model_cfg)?;
@@ -277,7 +263,7 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
 
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let (stop_input, mut term_rx, input_thread) = spawn_input_reader();
+    let mut term_stream = EventStream::new();
 
     if let Some(initial_task) = args.task {
         if let Err(err) = ctx.start_turn(Some(initial_task), &mut state) {
@@ -285,10 +271,10 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
         }
     }
 
-    let loop_result = run_event_loop(&mut terminal, &mut term_rx, &mut ctx, &mut state).await;
+    let loop_result = run_event_loop(&mut terminal, &mut term_stream, &mut ctx, &mut state).await;
 
-    stop_input.store(true, Ordering::Relaxed);
-    let _ = input_thread.join();
+    ctx.shutdown_active(&mut state).await;
+    drop(term_stream);
     drop(guard);
 
     ctx.export_session_if_requested();
@@ -298,7 +284,7 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
 
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    term_rx: &mut UnboundedReceiver<Event>,
+    term_stream: &mut EventStream,
     ctx: &mut SessionCtx,
     state: &mut TuiState,
 ) -> Result<()> {
@@ -319,7 +305,7 @@ async fn run_event_loop(
         let is_busy = state.phase.is_busy();
 
         let next = tokio::select! {
-            maybe_term = term_rx.recv() => LoopEvent::Term(maybe_term),
+            maybe_term = term_stream.next() => LoopEvent::Term(maybe_term),
             maybe_ev = async {
                 match active_rx {
                     Some(rx) => rx.recv().await,
@@ -346,8 +332,8 @@ async fn run_event_loop(
         };
 
         let should_exit = match next {
-            LoopEvent::Term(Some(ev)) => handle_terminal_event(ev, ctx, state),
-            LoopEvent::Term(None) => true,
+            LoopEvent::Term(Some(Ok(ev))) => handle_terminal_event(ev, ctx, state),
+            LoopEvent::Term(Some(Err(_)) | None) | LoopEvent::Sigterm => true,
             LoopEvent::AgentEv(Some(ev)) => {
                 state.apply_event(&ev);
                 false
@@ -372,17 +358,6 @@ async fn run_event_loop(
                 state.tick_spinner();
                 false
             }
-            LoopEvent::Sigterm => {
-                if let Some(mut active) = ctx.active.take() {
-                    active.cancel.cancel();
-                    if let Ok(Ok((controller, outcome))) =
-                        tokio::time::timeout(Duration::from_secs(2), &mut active.handle).await
-                    {
-                        ctx.finish_active(controller, outcome, state);
-                    }
-                }
-                true
-            }
         };
 
         if should_exit {
@@ -394,7 +369,7 @@ async fn run_event_loop(
 }
 
 enum LoopEvent {
-    Term(Option<Event>),
+    Term(Option<std::io::Result<Event>>),
     AgentEv(Option<RuntimeEvent>),
     Join(Box<Result<(SessionController, Result<TurnOutcome>), tokio::task::JoinError>>),
     Tick,
@@ -457,6 +432,11 @@ fn handle_key_event(key: KeyEvent, ctx: &mut SessionCtx, state: &mut TuiState) -
 
     if ctrl && key.code == KeyCode::Char('o') {
         state.toggle_collapse_outputs();
+        return false;
+    }
+
+    if ctrl && key.code == KeyCode::Char('r') {
+        state.toggle_reasoning();
         return false;
     }
 
@@ -577,8 +557,8 @@ fn handle_slash_command(cmd: &str, ctx: &mut SessionCtx, state: &mut TuiState) -
                  /continue  Resume an unfinished session without adding a message\n\
                  /quit      Exit the TUI (/exit also works)\n\n\
                  Keys: Enter send | Shift+Enter/Alt+Enter newline | PgUp/PgDn scroll |\n\
-                 Ctrl+O fold outputs | Ctrl+L follow bottom | Ctrl+U clear line |\n\
-                 Ctrl+W delete word | Esc cancel | Ctrl+C cancel/quit",
+                 Ctrl+O fold outputs | Ctrl+R toggle reasoning | Ctrl+L follow bottom |\n\
+                 Ctrl+U clear line | Ctrl+W delete word | Esc cancel | Ctrl+C cancel/quit",
             );
         }
         "/status" => {
