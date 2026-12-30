@@ -4,30 +4,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mini_nix_agent_core::{CancellationToken, FlakeSource, OutputStream};
 use std::fmt;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlakeSource {
-    Agent,
-    Project,
-}
-
-impl FlakeSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Agent => "dedicated agent flake",
-            Self::Project => "project flake",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputStream {
-    Stdout,
-    Stderr,
-}
 
 pub type OutputChunkCallback = Arc<dyn Fn(OutputStream, &str) + Send + Sync>;
 
@@ -35,9 +15,8 @@ pub type OutputChunkCallback = Arc<dyn Fn(OutputStream, &str) + Send + Sync>;
 pub struct ExecOptions<'a> {
     pub cwd: Option<&'a str>,
     pub timeout: Option<u64>,
-    pub allow_lkg_fallback: bool,
     pub on_chunk: Option<OutputChunkCallback>,
-    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub cancel: Option<CancellationToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -291,19 +270,9 @@ async fn kill_and_drain(
     combine_output(&stdout, &stderr)
 }
 
-async fn wait_for_cancel(cancel: &mut Option<tokio::sync::watch::Receiver<bool>>) {
-    match cancel.as_mut() {
-        Some(rx) => {
-            if *rx.borrow() {
-                return;
-            }
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() {
-                    return;
-                }
-            }
-            std::future::pending::<()>().await;
-        }
+async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -314,7 +283,7 @@ pub struct ProcessOptions<'a> {
     pub timeout_secs: u64,
     pub max_output_bytes: usize,
     pub on_chunk: Option<OutputChunkCallback>,
-    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub cancel: Option<CancellationToken>,
 }
 
 pub async fn run_process_group(
@@ -328,7 +297,7 @@ pub async fn run_process_group(
         timeout_secs,
         max_output_bytes,
         on_chunk,
-        mut cancel,
+        cancel,
     } = opts;
     let (program, command_args) = argv.split_first().ok_or_else(|| {
         ExecError::Spawn(std::io::Error::new(
@@ -337,7 +306,7 @@ pub async fn run_process_group(
         ))
     })?;
 
-    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err(ExecError::Cancelled {
             command: command_label.to_string(),
             partial_output: String::new(),
@@ -398,7 +367,7 @@ pub async fn run_process_group(
                 partial_output,
             })
         }
-        () = wait_for_cancel(&mut cancel) => {
+        () = wait_for_cancel(cancel.as_ref()) => {
             let partial_output = kill_and_drain(&mut child, child_pid, stdout_handle, stderr_handle).await;
             Err(ExecError::Cancelled {
                 command: command_label.to_string(),

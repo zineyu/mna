@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
-use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOptions, ExecOutput};
+use mini_nix_agent::env::{EnvSnapshot, Environment, ExecError, ExecOptions, ExecOutput};
 use mini_nix_agent::events::EventConsumer;
 use mini_nix_agent::model::{
     DeterministicModel, DeterministicStep, Message, ModelStats, Role, ToolCall,
@@ -23,8 +23,8 @@ impl StaticEnv {
         }
     }
 
-    fn info() -> EnvInfo {
-        EnvInfo {
+    fn info() -> EnvSnapshot {
+        EnvSnapshot {
             cwd: "/workspace".to_string(),
             project_root: "/workspace".to_string(),
             is_git_project: true,
@@ -54,7 +54,7 @@ impl Environment for StaticEnv {
             .expect("StaticEnv ran out of responses")
     }
 
-    fn env_info(&self) -> EnvInfo {
+    fn env_snapshot(&self) -> EnvSnapshot {
         Self::info()
     }
 }

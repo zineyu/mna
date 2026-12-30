@@ -1633,14 +1633,17 @@ dependencies = [
  "crossterm",
  "libc",
  "mini-nix-agent-agent",
+ "mini-nix-agent-core",
  "mini-nix-agent-env",
  "mini-nix-agent-model",
+ "mini-nix-agent-store",
  "mini-nix-agent-trajectory",
  "owo-colors",
  "ratatui",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1649,12 +1652,27 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "mini-nix-agent-core",
  "mini-nix-agent-env",
  "mini-nix-agent-model",
  "minijinja",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "mini-nix-agent-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1663,11 +1681,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "libc",
+ "mini-nix-agent-core",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1679,6 +1700,20 @@ dependencies = [
  "genai",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mini-nix-agent-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "mini-nix-agent-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

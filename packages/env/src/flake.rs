@@ -1,5 +1,8 @@
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use sha2::{Digest, Sha256};
 
 pub const DEFAULT_FLAKE_NIX: &str = include_str!("../../../nix/default-flake.nix");
 pub const AGENT_FLAKE_DIR_NAME: &str = ".mini-nix-agent";
@@ -62,6 +65,27 @@ pub fn detect_project_root(cwd: &Path) -> (PathBuf, bool) {
     (resolved_cwd, false)
 }
 
+pub async fn detect_project_root_async(cwd: &Path) -> (PathBuf, bool) {
+    let resolved_cwd = canonicalize_lossy(cwd);
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&resolved_cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .await;
+
+    if let Ok(out) = output {
+        if out.status.success() {
+            let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !root.is_empty() {
+                return (canonicalize_lossy(Path::new(&root)), true);
+            }
+        }
+    }
+
+    (resolved_cwd, false)
+}
+
 pub fn is_git_tracked(dir: &Path, filename: &str) -> bool {
     Command::new("git")
         .arg("-C")
@@ -70,6 +94,18 @@ pub fn is_git_tracked(dir: &Path, filename: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub async fn is_git_tracked_async(dir: &Path, filename: &str) -> bool {
+    tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--error-unmatch", filename])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
         .is_ok_and(|s| s.success())
 }
 
@@ -83,45 +119,38 @@ pub fn resolve_local_flake_uri(dir: &Path) -> String {
     }
 }
 
+pub async fn resolve_local_flake_uri_async(dir: &Path) -> String {
+    let resolved = canonicalize_lossy(dir);
+    let encoded = percent_encode_uri_path(&resolved);
+    if is_git_tracked_async(&resolved, "flake.nix").await {
+        format!("git+file://{encoded}")
+    } else {
+        format!("path:{encoded}")
+    }
+}
+
 pub fn flake_dir_uri(flake_nix: &Path) -> String {
     let dir = flake_nix.parent().unwrap_or_else(|| Path::new("."));
     let resolved = canonicalize_lossy(dir);
     format!("path:{}", percent_encode_uri_path(&resolved))
 }
 
-fn fnv1a_64_seeded(seed: u64, parts: &[&[u8]]) -> u64 {
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = seed;
-    for part in parts {
-        for &byte in &(part.len() as u64).to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
-        for &byte in *part {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
     }
-    hash
-}
-
-fn fnv1a_64(input: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
-    for &byte in input {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
+    out
 }
 
 pub fn fingerprint_128_hex(parts: &[&[u8]]) -> String {
-    const SEED_A: u64 = 0xcbf2_9ce4_8422_2325;
-    const SEED_B: u64 = 0x8422_2325_cbf2_9ce4;
-    let hi = fnv1a_64_seeded(SEED_A, parts);
-    let lo = fnv1a_64_seeded(SEED_B, parts);
-    format!("{hi:016x}{lo:016x}")
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(*part);
+    }
+    let digest = hasher.finalize();
+    hex_encode(&digest[..16])
 }
 
 pub fn project_slug_and_hash(project_root: &Path) -> String {
@@ -143,8 +172,9 @@ pub fn project_slug_and_hash(project_root: &Path) -> String {
     let slug = slug.trim_matches('-');
     let slug = if slug.is_empty() { "project" } else { slug };
 
-    let hash = fnv1a_64(canonical.to_string_lossy().as_bytes()) & 0xffff_ffff;
-    format!("{slug}-{hash:08x}")
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hash_hex = hex_encode(&digest[..4]);
+    format!("{slug}-{hash_hex}")
 }
 
 pub fn project_flake_dir(project_root: &Path) -> PathBuf {
@@ -205,7 +235,6 @@ pub fn percent_encode_uri_path(path: &Path) -> String {
         if safe {
             out.push(byte as char);
         } else {
-            use std::fmt::Write;
             let _ = write!(out, "%{byte:02X}");
         }
     }

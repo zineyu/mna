@@ -1,5 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostEnv(BTreeMap<String, String>);
+
+impl HostEnv {
+    pub fn from_process() -> Self {
+        Self(std::env::vars().collect())
+    }
+
+    pub fn from_map(map: BTreeMap<String, String>) -> Self {
+        Self(map)
+    }
+
+    pub fn as_map(&self) -> &BTreeMap<String, String> {
+        &self.0
+    }
+
+    pub fn filter(
+        &self,
+        keep_env: &[String],
+        scrub_patterns: &[String],
+        apply_pure: bool,
+    ) -> BTreeMap<String, String> {
+        filter_host_env(&self.0, keep_env, scrub_patterns, apply_pure)
+    }
+}
+
 pub fn default_keep_env() -> Vec<String> {
     [
         "HOME",

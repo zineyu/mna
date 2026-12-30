@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use clap::Parser;
 use mini_nix_agent::agent::{AgentEvent, ExitStatus};
 use mini_nix_agent::cli::{Cli, Commands};
-use mini_nix_agent::env::{EnvInfo, ExecOutput, OutputStream};
+use mini_nix_agent::env::{EnvSnapshot, ExecOutput, OutputStream};
 use mini_nix_agent::model::{Message, ModelStats, Role, ToolCall};
 use mini_nix_agent::trajectory::LoadedTrajectory;
 use mini_nix_agent::tui::input::InputState;
@@ -15,8 +15,8 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
-fn fake_env_info() -> EnvInfo {
-    EnvInfo {
+fn fake_env_info() -> EnvSnapshot {
+    EnvSnapshot {
         cwd: "/workspace/my-repo".to_string(),
         project_root: "/workspace/my-repo".to_string(),
         is_git_project: true,

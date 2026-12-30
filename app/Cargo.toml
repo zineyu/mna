@@ -26,9 +26,12 @@ owo-colors.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 mini-nix-agent-agent.workspace = true
+mini-nix-agent-core.workspace = true
 mini-nix-agent-env.workspace = true
 mini-nix-agent-model.workspace = true
+mini-nix-agent-store.workspace = true
 mini-nix-agent-trajectory.workspace = true
 
 [dev-dependencies]

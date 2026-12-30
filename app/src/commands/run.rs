@@ -7,6 +7,7 @@ use owo_colors::OwoColorize;
 use crate::agent::{Agent, ExitStatus};
 use crate::cli::RunArgs;
 use crate::commands::{load_resume_target, resolve_db_path};
+use crate::core::CancellationToken;
 use crate::env::{Environment, NixEnvironment};
 use crate::events::EventConsumer;
 use crate::model::create_model;
@@ -23,8 +24,9 @@ async fn read_task_from_stdin() -> Result<String> {
     .await?
 }
 
-fn spawn_cancel_listener() -> tokio::sync::watch::Receiver<bool> {
-    let (tx, rx) = tokio::sync::watch::channel(false);
+fn spawn_cancel_listener() -> CancellationToken {
+    let token = CancellationToken::new();
+    let cloned = token.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -42,9 +44,9 @@ fn spawn_cancel_listener() -> tokio::sync::watch::Receiver<bool> {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
-        let _ = tx.send(true);
+        cloned.cancel();
     });
-    rx
+    token
 }
 
 #[allow(clippy::too_many_lines)]
@@ -69,7 +71,7 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
 
     let env_impl = NixEnvironment::new(common.nix.to_config());
     env_impl.ensure_and_resolve(None)?;
-    let env_info = env_impl.env_info();
+    let env_info = env_impl.env_snapshot();
 
     let store = if common.no_db {
         None

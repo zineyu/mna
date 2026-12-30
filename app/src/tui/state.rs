@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::agent::{AgentEvent, ExitStatus};
-use crate::env::{EnvInfo, ExecOutput, OutputStream};
+use crate::env::{EnvSnapshot, ExecOutput, OutputStream};
 use crate::model::{ModelStats, Role};
 use crate::trajectory::LoadedTrajectory;
 use crate::tui::input::InputState;
@@ -206,7 +206,7 @@ pub enum TimelineEntry {
 }
 
 pub struct TuiState {
-    pub env_info: EnvInfo,
+    pub env_info: EnvSnapshot,
     pub stats: ModelStats,
     pub step_limit: usize,
     pub cost_limit: f64,
@@ -225,7 +225,7 @@ pub struct TuiState {
 
 impl TuiState {
     pub fn new(
-        env_info: EnvInfo,
+        env_info: EnvSnapshot,
         model_name: String,
         provider: String,
         step_limit: usize,

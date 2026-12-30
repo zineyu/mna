@@ -16,13 +16,13 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::agent::{Agent, AgentEvent, AgentRunResult, ExitStatus};
 use crate::cli::TuiArgs;
 use crate::commands::{load_resume_target, resolve_db_path};
-use crate::env::{EnvInfo, Environment, NixEnvironment};
+use crate::core::CancellationToken;
+use crate::env::{EnvSnapshot, Environment, NixEnvironment};
 use crate::events::persist_trajectory_event;
 use crate::model::create_model;
 use crate::trajectory::{
@@ -108,7 +108,7 @@ fn spawn_input_reader() -> (
 struct ActiveRun {
     handle: JoinHandle<(Agent, Result<AgentRunResult>)>,
     event_rx: UnboundedReceiver<AgentEvent>,
-    cancel_tx: watch::Sender<bool>,
+    cancel: CancellationToken,
 }
 
 struct SessionCtx {
@@ -119,7 +119,7 @@ struct SessionCtx {
     session_task: Option<String>,
     has_run: bool,
     last_exit_status: Option<String>,
-    env_info: EnvInfo,
+    env_info: EnvSnapshot,
     output_path: Option<PathBuf>,
 }
 
@@ -202,8 +202,8 @@ impl SessionCtx {
             return Err(anyhow!("agent instance is unavailable"));
         };
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        agent = agent.with_events(event_tx).with_cancel(cancel_rx);
+        let cancel = CancellationToken::new();
+        agent = agent.with_events(event_tx).with_cancel(cancel.clone());
 
         let handle = if self.has_run {
             let task = self.session_task.clone().unwrap_or_default();
@@ -227,7 +227,7 @@ impl SessionCtx {
         self.active = Some(ActiveRun {
             handle,
             event_rx,
-            cancel_tx,
+            cancel,
         });
         state.phase = RunPhase::Running;
         state.status_hint = None;
@@ -329,7 +329,7 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
 
     let env_impl = NixEnvironment::new(common.nix.to_config());
     env_impl.ensure_and_resolve(None)?;
-    let env_info = env_impl.env_info();
+    let env_info = env_impl.env_snapshot();
 
     let store = if common.no_db {
         None
@@ -486,7 +486,7 @@ async fn run_event_loop(
             }
             LoopEvent::Sigterm => {
                 if let Some(active) = &ctx.active {
-                    let _ = active.cancel_tx.send(true);
+                    active.cancel.cancel();
                 }
                 true
             }
@@ -621,7 +621,7 @@ fn handle_ctrl_c(ctx: &mut SessionCtx, state: &mut TuiState) -> bool {
 
 fn trigger_cancel(ctx: &SessionCtx, state: &mut TuiState) {
     if let Some(active) = &ctx.active {
-        let _ = active.cancel_tx.send(true);
+        active.cancel.cancel();
         state.phase = RunPhase::Cancelling;
         state.status_hint = Some("Cancelling... press Ctrl+C again to force quit".to_string());
     }

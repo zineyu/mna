@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use clap::Parser;
 use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::cli::{Cli, Commands};
-use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOptions, ExecOutput, FlakeSource};
+use mini_nix_agent::env::{
+    EnvSnapshot, Environment, ExecError, ExecOptions, ExecOutput, FlakeSource,
+};
 use mini_nix_agent::model::{DeterministicModel, DeterministicStep, Role, ToolCall};
 use mini_nix_agent::trajectory::save_trajectory;
 use serde_json::{json, Value};
@@ -16,25 +18,19 @@ const FAKE_AGENT_FLAKE: &str = "/workspace/.mini-nix-agent/flake.nix";
 struct FakeEnv {
     responses: Mutex<VecDeque<Result<ExecOutput, ExecError>>>,
     commands: Arc<Mutex<Vec<String>>>,
-    lkg_flags: Arc<Mutex<Vec<bool>>>,
 }
 
 type SharedVec<T> = Arc<Mutex<Vec<T>>>;
 
 impl FakeEnv {
-    fn new(
-        responses: Vec<Result<ExecOutput, ExecError>>,
-    ) -> (Self, SharedVec<String>, SharedVec<bool>) {
+    fn new(responses: Vec<Result<ExecOutput, ExecError>>) -> (Self, SharedVec<String>) {
         let commands = Arc::new(Mutex::new(Vec::new()));
-        let lkg_flags = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 responses: Mutex::new(VecDeque::from(responses)),
                 commands: Arc::clone(&commands),
-                lkg_flags: Arc::clone(&lkg_flags),
             },
             commands,
-            lkg_flags,
         )
     }
 }
@@ -44,10 +40,9 @@ impl Environment for FakeEnv {
     async fn execute_streaming(
         &self,
         command: &str,
-        opts: ExecOptions<'_>,
+        _opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
         self.commands.lock().unwrap().push(command.to_string());
-        self.lkg_flags.lock().unwrap().push(opts.allow_lkg_fallback);
         self.responses
             .lock()
             .unwrap()
@@ -55,8 +50,8 @@ impl Environment for FakeEnv {
             .expect("FakeEnv ran out of responses")
     }
 
-    fn env_info(&self) -> EnvInfo {
-        EnvInfo {
+    fn env_snapshot(&self) -> EnvSnapshot {
+        EnvSnapshot {
             cwd: "/workspace".to_string(),
             project_root: "/workspace".to_string(),
             is_git_project: true,
@@ -86,7 +81,7 @@ async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
         ],
         0.1,
     );
-    let (env, commands, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
+    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let run_res = agent.run("Inspect the repo").await.unwrap();
@@ -104,7 +99,7 @@ async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
         &traj_path,
         &agent.messages,
         &agent.model.stats(),
-        &agent.env.env_info(),
+        &agent.env.env_snapshot(),
         run_res.exit_status.as_str(),
         &run_res.result,
     )
@@ -149,7 +144,7 @@ async fn agent_recovers_from_format_errors_and_executes_multiple_calls_sequentia
         ],
         0.0,
     );
-    let (env, commands, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
+    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Test sequential tool calls").await.unwrap();
@@ -184,7 +179,7 @@ async fn agent_recovers_from_timeout() {
         ],
         0.0,
     );
-    let (env, _, _) = FakeEnv::new(vec![Err(ExecError::Timeout {
+    let (env, _) = FakeEnv::new(vec![Err(ExecError::Timeout {
         command: "sleep 10".to_string(),
         timeout_secs: 2,
         partial_output: "partial log".to_string(),
@@ -211,7 +206,7 @@ async fn agent_recovers_from_env_build_failed_with_source_attribution_and_lkg_fl
         ],
         0.0,
     );
-    let (env, _, lkg_flags) = FakeEnv::new(vec![
+    let (env, _) = FakeEnv::new(vec![
         Err(ExecError::EnvBuildFailed {
             source: FlakeSource::Project,
             flake_path: "/workspace/flake.nix".to_string(),
@@ -230,7 +225,6 @@ async fn agent_recovers_from_env_build_failed_with_source_attribution_and_lkg_fl
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Repair project flake").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert_eq!(*lkg_flags.lock().unwrap(), vec![false, true, true]);
     assert!(agent.messages[3].content.contains("project flake"));
     assert!(agent.messages[3].content.contains("/workspace/flake.nix"));
     assert!(agent.messages[3].content.contains("syntax error"));
@@ -251,7 +245,7 @@ async fn agent_enforces_step_and_cost_limits_without_polluting_history() {
         ],
         0.0,
     );
-    let (env_step, _, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
+    let (env_step, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
     let mut agent_step = Agent::new(model_step, Box::new(env_step), cfg_step);
     let res_step = agent_step.run("Hit step limit").await.unwrap();
     assert_eq!(res_step.exit_status, ExitStatus::LimitsExceeded);
@@ -270,7 +264,7 @@ async fn agent_enforces_step_and_cost_limits_without_polluting_history() {
         ],
         0.0,
     );
-    let (env_resume, _, _) = FakeEnv::new(vec![]);
+    let (env_resume, _) = FakeEnv::new(vec![]);
     let mut agent_resume = Agent::new(
         model_resume,
         Box::new(env_resume),
@@ -307,7 +301,7 @@ async fn agent_enforces_step_and_cost_limits_without_polluting_history() {
         ],
         1.5,
     );
-    let (env_cost, _, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
+    let (env_cost, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
     let mut agent_cost = Agent::new(model_cost, Box::new(env_cost), cfg_cost);
     let res_cost = agent_cost.run("Hit cost limit").await.unwrap();
     assert_eq!(res_cost.exit_status, ExitStatus::LimitsExceeded);
@@ -332,7 +326,7 @@ async fn agent_truncates_long_output() {
         ],
         0.0,
     );
-    let (env, _, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined(long_output, 0))]);
+    let (env, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined(long_output, 0))]);
 
     let mut agent = Agent::new(model, Box::new(env), cfg);
     let res = agent.run("Read big output").await.unwrap();
@@ -352,7 +346,7 @@ async fn agent_rejects_plain_text_and_requires_tool_call() {
         ],
         0.0,
     );
-    let (env, commands, _) = FakeEnv::new(vec![]);
+    let (env, commands) = FakeEnv::new(vec![]);
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Enforce tools").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);

@@ -4,10 +4,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use mini_nix_agent::env::{
-    build_flake_shell_expr, collect_flake_files, ensure_project_flake_file, merge_dev_envs,
-    percent_encode_uri_path, project_flake_path, render_dev_env_script, run_process_group,
-    DevEnvJson, DevEnvVar, Environment, ExecError, ExecOptions, NixEnvironment,
-    NixEnvironmentConfig, ProcessOptions, AGENT_FLAKE_DIR_NAME, DEFAULT_FLAKE_NIX, WRAPPER_SCRIPT,
+    build_flake_shell_expr, clean_cache_dir, collect_flake_files, collect_project_flake_files,
+    ensure_project_flake_file, merge_dev_envs, percent_encode_uri_path, project_flake_path,
+    render_dev_env_script, run_process_group, CancellationToken, DevEnvJson, DevEnvVar, EnvHealth,
+    Environment, ExecError, HostEnv, NixEnvironment, NixEnvironmentConfig, ProcessOptions,
+    AGENT_FLAKE_DIR_NAME, DEFAULT_FLAKE_NIX, WRAPPER_SCRIPT,
 };
 use tempfile::TempDir;
 
@@ -510,7 +511,8 @@ async fn process_group_cancellation_kills_descendants() {
     );
     let argv = vec!["bash".to_string(), "-c".to_string(), script.clone()];
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let (tx, rx) = tokio::sync::watch::channel(false);
+    let cancel = CancellationToken::new();
+    let cancel_rx = cancel.clone();
 
     let handle = tokio::spawn(async move {
         let dir = tmp;
@@ -523,7 +525,7 @@ async fn process_group_cancellation_kills_descendants() {
                 timeout_secs: 30,
                 max_output_bytes: 64 * 1024,
                 on_chunk: None,
-                cancel: Some(rx),
+                cancel: Some(cancel_rx),
             },
         )
         .await;
@@ -536,7 +538,7 @@ async fn process_group_cancellation_kills_descendants() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tx.send(true).unwrap();
+    cancel.cancel();
 
     let (res, _dir) = handle.await.unwrap();
     let err = res.unwrap_err();
@@ -703,13 +705,16 @@ async fn live_merge_project_and_agent_flakes_with_pure_isolation() {
 "#;
     git_init_and_commit(&repo, &[("flake.nix", project_flake)]);
 
-    std::env::set_var("OPENAI_API_KEY", "should-not-leak");
-    std::env::set_var("RANDOM_HOST_VAR", "also-isolated");
+    let mut injected = BTreeMap::new();
+    injected.insert("HOME".to_string(), "/tmp/fake-home".to_string());
+    injected.insert("OPENAI_API_KEY".to_string(), "should-not-leak".to_string());
+    injected.insert("RANDOM_HOST_VAR".to_string(), "also-isolated".to_string());
 
     let env = NixEnvironment::new(NixEnvironmentConfig {
         cwd: repo.display().to_string(),
         agent_dir: Some(agent_tmp.path().to_path_buf()),
         pure: true,
+        host_env: Some(HostEnv::from_map(injected)),
         ..Default::default()
     });
     let resolved = env.ensure_and_resolve(None).unwrap();
@@ -931,13 +936,7 @@ async fn live_broken_agent_flake_falls_back_to_lkg_and_recovers() {
     }
 
     let fallback_out = env
-        .execute_streaming(
-            "echo repaired_in_lkg",
-            ExecOptions {
-                allow_lkg_fallback: true,
-                ..Default::default()
-            },
-        )
+        .execute("echo repaired_in_lkg", None, None)
         .await
         .unwrap();
     assert_eq!(fallback_out.returncode, 0);
@@ -953,4 +952,117 @@ async fn live_broken_agent_flake_falls_back_to_lkg_and_recovers() {
     assert_eq!(recovered.returncode, 0);
     assert!(recovered.stdout.contains("back_to_normal"));
     assert!(recovered.env_warning.is_none());
+}
+
+#[test]
+fn git_aware_project_fingerprint_skips_untracked_dirs_and_honors_watch_files() {
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = std::fs::canonicalize(repo_tmp.path()).unwrap();
+    git_init_and_commit(
+        &repo,
+        &[
+            ("flake.nix", "{ outputs = { self }: {}; }\n"),
+            ("nix/shell.nix", "{ a = 1; }\n"),
+        ],
+    );
+    std::fs::create_dir_all(repo.join("untracked_dir")).unwrap();
+    std::fs::write(repo.join("untracked_dir/noise.nix"), "{ noise = 1; }\n").unwrap();
+    std::fs::write(repo.join("custom.env"), "FOO=bar\n").unwrap();
+
+    let files = collect_project_flake_files(&repo, true, &["custom.env".to_string()]);
+    assert!(files.iter().any(|p| p.ends_with("flake.nix")));
+    assert!(files.iter().any(|p| p.ends_with("nix/shell.nix")));
+    assert!(files.iter().any(|p| p.ends_with("custom.env")));
+    assert!(!files
+        .iter()
+        .any(|p| p.to_string_lossy().contains("noise.nix")));
+}
+
+#[tokio::test]
+async fn encapsulated_degraded_health_falls_back_and_recovers_without_caller_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let agent_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let bin_tmp = TempDir::new().unwrap();
+    let fake_nix = bin_tmp.path().join("fake-nix");
+    let flag_file = bin_tmp.path().join("fail.flag");
+
+    let bash_path = Command::new("which")
+        .arg("bash")
+        .output()
+        .ok()
+        .and_then(|o| {
+            o.status
+                .success()
+                .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .unwrap_or_else(|| "/bin/bash".to_string());
+
+    let script = format!(
+        "#!/bin/sh\nif [ -f '{}' ]; then\n  echo 'simulated nix eval error' >&2\n  exit 1\nfi\ncat <<'JSON'\n{{\"bashFunctions\":{{}},\"variables\":{{\"BASH\":{{\"type\":\"exported\",\"value\":\"{bash_path}\"}},\"PATH\":{{\"type\":\"exported\",\"value\":\"/usr/bin:/bin\"}}}}}}\nJSON\n",
+        flag_file.display()
+    );
+    std::fs::write(&fake_nix, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_nix).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_nix, perms).unwrap();
+
+    let mut host_map = BTreeMap::new();
+    host_map.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    host_map.insert("HOME".to_string(), repo_tmp.path().display().to_string());
+
+    let env = NixEnvironment::new(NixEnvironmentConfig {
+        cwd: repo_tmp.path().display().to_string(),
+        agent_dir: Some(agent_tmp.path().to_path_buf()),
+        disable_flake: true,
+        nix_bin: fake_nix.display().to_string(),
+        host_env: Some(HostEnv::from_map(host_map)),
+        ..Default::default()
+    });
+    let resolved = env.ensure_and_resolve(None).unwrap();
+    let original = std::fs::read_to_string(&resolved.agent_flake_nix).unwrap();
+
+    // 1. Initial healthy materialize + execute.
+    let out1 = env.execute("echo ok1", None, None).await.unwrap();
+    assert_eq!(out1.returncode, 0);
+    assert!(out1.env_warning.is_none());
+    assert_eq!(env.health().await, EnvHealth::Healthy);
+
+    // 2. Break flake -> first call returns EnvBuildFailed and marks health Degraded.
+    std::fs::write(&flag_file, "1").unwrap();
+    std::fs::write(&resolved.agent_flake_nix, "# broken v1\n").unwrap();
+    let err = env.execute("echo fail", None, None).await.unwrap_err();
+    match err {
+        ExecError::EnvBuildFailed { lkg_available, .. } => assert!(lkg_available),
+        other => panic!("expected EnvBuildFailed, got {other:?}"),
+    }
+    assert!(matches!(env.health().await, EnvHealth::Degraded { .. }));
+
+    // 3. Same broken fingerprint -> automatically runs in LKG with env_warning (NO caller flag!).
+    let fallback = env.execute("echo in_lkg", None, None).await.unwrap();
+    assert_eq!(fallback.returncode, 0);
+    assert_eq!(fallback.stdout.trim(), "in_lkg");
+    assert!(fallback.env_warning.is_some());
+
+    // 4. Fix flake -> fingerprint changes -> automatically re-evaluates and becomes Healthy.
+    std::fs::remove_file(&flag_file).unwrap();
+    std::fs::write(&resolved.agent_flake_nix, original).unwrap();
+    let recovered = env.execute("echo healed", None, None).await.unwrap();
+    assert_eq!(recovered.returncode, 0);
+    assert_eq!(recovered.stdout.trim(), "healed");
+    assert!(recovered.env_warning.is_none());
+    assert_eq!(env.health().await, EnvHealth::Healthy);
+
+    // 5. clean_cache removes cached entries.
+    let removed = env.clean_cache(None).unwrap();
+    assert!(removed >= 1);
+    assert_eq!(
+        clean_cache_dir(&mini_nix_agent::env::project_cache_dir(
+            agent_tmp.path(),
+            &resolved.project_root
+        ))
+        .unwrap(),
+        0
+    );
 }

@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use minijinja::{Environment as JinjaEnv, UndefinedBehavior};
 use serde_json::{json, Map, Value};
 
+use mini_nix_agent_core::CancellationToken;
 use mini_nix_agent_env::{Environment, ExecError, ExecOptions, ExecOutput, OutputChunkCallback};
 use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, Role, ToolCall};
 
@@ -23,8 +24,7 @@ pub struct Agent {
     events: Option<UnboundedSender<AgentEvent>>,
     task: String,
     start_time: Option<Instant>,
-    cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    allow_lkg_fallback: bool,
+    cancel: Option<CancellationToken>,
 }
 
 impl Agent {
@@ -38,7 +38,6 @@ impl Agent {
             task: String::new(),
             start_time: None,
             cancel: None,
-            allow_lkg_fallback: false,
         }
     }
 
@@ -55,21 +54,24 @@ impl Agent {
     }
 
     #[must_use]
-    pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
         self
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     pub fn render_template(&self, template: &str, extra: Map<String, Value>) -> Result<String> {
-        let info = self.env.env_info();
-        let mut ctx = match serde_json::to_value(&info).context("failed to serialize EnvInfo")? {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
+        let info = self.env.env_snapshot();
+        let mut ctx =
+            match serde_json::to_value(&info).context("failed to serialize EnvSnapshot")? {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
         let stats = self.model.stats();
         ctx.insert("provider".into(), Value::String(stats.provider));
         ctx.insert("model_name".into(), Value::String(stats.model_name));
@@ -149,7 +151,6 @@ impl Agent {
         self.task = task.to_string();
         self.messages.clear();
         self.start_time = Some(Instant::now());
-        self.allow_lkg_fallback = false;
 
         let system_msg = self.render_template(prompts::DEFAULT_SYSTEM_TEMPLATE, Map::new())?;
         self.add_message(Role::System, system_msg, Map::new());
@@ -216,18 +217,12 @@ impl Agent {
         let opts = ExecOptions {
             cwd: None,
             timeout: self.effective_timeout(),
-            allow_lkg_fallback: self.allow_lkg_fallback,
             on_chunk: Some(chunk_cb),
             cancel: self.cancel.clone(),
         };
 
         let output = match self.env.execute_streaming(action, opts).await {
-            Ok(out) => {
-                if out.env_warning.is_none() {
-                    self.allow_lkg_fallback = false;
-                }
-                out
-            }
+            Ok(out) => out,
             Err(ExecError::Timeout {
                 command,
                 timeout_secs,
@@ -260,7 +255,6 @@ impl Agent {
                 error,
                 lkg_available: true,
             }) => {
-                self.allow_lkg_fallback = true;
                 self.emit(AgentEvent::EnvBuildFailed(error.clone()));
                 let mut extra = Map::new();
                 extra.insert("flake_source".into(), Value::String(source.as_str().into()));
@@ -309,24 +303,14 @@ impl Agent {
             return Err(StepError::Terminating(status, msg));
         }
         let tools = builtin_tools();
-        let mut cancel_rx = self.cancel.clone();
+        let cancel = self.cancel.clone();
         let resp = tokio::select! {
             res = self.model.query(&self.messages, &tools) => {
                 res.map_err(StepError::Fatal)?
             }
             () = async {
-                match cancel_rx.as_mut() {
-                    Some(rx) => {
-                        if *rx.borrow() {
-                            return;
-                        }
-                        while rx.changed().await.is_ok() {
-                            if *rx.borrow() {
-                                return;
-                            }
-                        }
-                        std::future::pending::<()>().await;
-                    }
+                match cancel {
+                    Some(token) => token.cancelled().await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
@@ -483,7 +467,6 @@ impl Agent {
         self.messages = messages;
         self.model.restore_stats(stats);
         self.start_time = Some(Instant::now());
-        self.allow_lkg_fallback = false;
 
         if let Some(last) = self.messages.last().cloned() {
             if last.role == Role::Assistant {

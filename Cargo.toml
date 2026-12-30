@@ -12,6 +12,7 @@ anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
+futures-util = "0.3"
 genai = "0.7"
 libc = "0.2"
 minijinja = "2"
@@ -20,9 +21,13 @@ ratatui = { version = "0.30", features = ["crossterm_0_29"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "io-util", "sync", "signal"] }
+tokio-util = "0.7"
+mini-nix-agent-core = { path = "packages/core" }
+mini-nix-agent-store = { path = "packages/store" }
 mini-nix-agent-env = { path = "packages/env" }
 mini-nix-agent-model = { path = "packages/model" }
 mini-nix-agent-agent = { path = "packages/agent" }
