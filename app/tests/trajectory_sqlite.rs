@@ -93,7 +93,7 @@ fn sqlite_store_incremental_persist_list_and_load() {
                 tool_name: None,
                 reasoning_content: Some("thinking".to_string()),
                 thought_signatures: vec!["sig_turn".to_string()],
-                extra: Default::default(),
+                extra: serde_json::Map::default(),
             },
         )
         .unwrap();
@@ -181,7 +181,7 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
                     tool_name: None,
                     reasoning_content: None,
                     thought_signatures: Vec::new(),
-                    extra: Default::default(),
+                    extra: serde_json::Map::default(),
                 },
             )
             .unwrap();

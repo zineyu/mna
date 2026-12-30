@@ -18,8 +18,7 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn generate_session_id() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis());
     let pid = std::process::id();
     let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("s-{millis}-{pid}-{seq}")

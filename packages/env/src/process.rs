@@ -302,7 +302,7 @@ async fn wait_for_cancel(cancel: &mut Option<tokio::sync::watch::Receiver<bool>>
                     return;
                 }
             }
-            std::future::pending::<()>().await
+            std::future::pending::<()>().await;
         }
         None => std::future::pending::<()>().await,
     }
@@ -330,7 +330,7 @@ pub async fn run_process_group(
         on_chunk,
         mut cancel,
     } = opts;
-    let (program, args) = argv.split_first().ok_or_else(|| {
+    let (program, command_args) = argv.split_first().ok_or_else(|| {
         ExecError::Spawn(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "empty command argv",
@@ -345,7 +345,7 @@ pub async fn run_process_group(
     }
 
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    cmd.args(command_args)
         .current_dir(cwd)
         .env_clear()
         .envs(env)
@@ -390,7 +390,7 @@ pub async fn run_process_group(
                 truncated_stderr_bytes,
             })
         }
-        _ = tokio::time::sleep(timeout_duration) => {
+        () = tokio::time::sleep(timeout_duration) => {
             let partial_output = kill_and_drain(&mut child, child_pid, stdout_handle, stderr_handle).await;
             Err(ExecError::Timeout {
                 command: command_label.to_string(),
@@ -398,7 +398,7 @@ pub async fn run_process_group(
                 partial_output,
             })
         }
-        _ = wait_for_cancel(&mut cancel) => {
+        () = wait_for_cancel(&mut cancel) => {
             let partial_output = kill_and_drain(&mut child, child_pid, stdout_handle, stderr_handle).await;
             Err(ExecError::Cancelled {
                 command: command_label.to_string(),

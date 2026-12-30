@@ -39,7 +39,7 @@ pub struct NixShellArgs {
     /// Explicit path override for the dedicated agent flake.nix file or directory
     #[arg(long)]
     pub agent_flake: Option<PathBuf>,
-    /// Explicit project flake ref to merge (defaults to <project_root>/flake.nix if present)
+    /// Explicit project flake ref to merge (defaults to `<project_root>/flake.nix` if present)
     #[arg(long)]
     pub flake: Option<String>,
     /// Project flake devShell attribute name (defaults to 'default')
@@ -48,7 +48,7 @@ pub struct NixShellArgs {
     /// Disable merging the project's flake.nix
     #[arg(long)]
     pub no_flake: bool,
-    /// Enable isolated/pure Nix shell (env filtering + IN_NIX_SHELL=pure)
+    /// Enable isolated/pure Nix shell (env filtering + `IN_NIX_SHELL=pure`)
     #[arg(long, conflicts_with = "no_pure")]
     pub pure: bool,
     /// Disable isolated/pure Nix shell

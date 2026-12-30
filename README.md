@@ -76,8 +76,8 @@ mini-nix-agent run \
 
 ```bash
 # 格式检查与 Clippy
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 
 # 运行单元测试
 cargo test

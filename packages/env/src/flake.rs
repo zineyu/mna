@@ -70,8 +70,7 @@ pub fn is_git_tracked(dir: &Path, filename: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 pub fn resolve_local_flake_uri(dir: &Path) -> String {
@@ -91,7 +90,7 @@ pub fn flake_dir_uri(flake_nix: &Path) -> String {
 }
 
 fn fnv1a_64_seeded(seed: u64, parts: &[&[u8]]) -> u64 {
-    const PRIME: u64 = 0x100000001b3;
+    const PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = seed;
     for part in parts {
         for &byte in &(part.len() as u64).to_le_bytes() {
@@ -107,8 +106,8 @@ fn fnv1a_64_seeded(seed: u64, parts: &[&[u8]]) -> u64 {
 }
 
 fn fnv1a_64(input: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = OFFSET_BASIS;
     for &byte in input {
         hash ^= u64::from(byte);
@@ -118,8 +117,8 @@ fn fnv1a_64(input: &[u8]) -> u64 {
 }
 
 pub fn fingerprint_128_hex(parts: &[&[u8]]) -> String {
-    const SEED_A: u64 = 0xcbf29ce484222325;
-    const SEED_B: u64 = 0x84222325cbf29ce4;
+    const SEED_A: u64 = 0xcbf2_9ce4_8422_2325;
+    const SEED_B: u64 = 0x8422_2325_cbf2_9ce4;
     let hi = fnv1a_64_seeded(SEED_A, parts);
     let lo = fnv1a_64_seeded(SEED_B, parts);
     format!("{hi:016x}{lo:016x}")

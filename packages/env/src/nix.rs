@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use crate::cache::{
     atomic_write_file, compute_agent_fingerprint, compute_merged_fingerprint,
     compute_project_fingerprint, load_cached_json, load_cached_project_json, read_file_capped,
-    EnvCacheState, MaterializedShell,
+    CachedProjectEnv, EnvCacheState, MaterializedShell,
 };
 use crate::dev_env::{
     extract_bash_bin, merge_dev_envs, render_dev_env_script, validate_dev_env_json_store_paths,
@@ -161,8 +161,7 @@ impl NixEnvironment {
         match base {
             Some(dir) => canonicalize_lossy(Path::new(dir)),
             None => std::env::current_dir()
-                .map(|p| canonicalize_lossy(&p))
-                .unwrap_or_else(|_| PathBuf::from(".")),
+                .map_or_else(|_| PathBuf::from("."), |p| canonicalize_lossy(&p)),
         }
     }
 
@@ -448,8 +447,12 @@ impl NixEnvironment {
 
         let disk_path = cache_dir.join(format!("project-{project_fp}.json"));
         if let Some(cached) = load_cached_project_json(&disk_path) {
-            state.project_cache = Some((project_fp.to_string(), cached.clone()));
-            return Ok(cached);
+            let env_opt = match cached {
+                CachedProjectEnv::Absent => None,
+                CachedProjectEnv::Present(env) => Some(env),
+            };
+            state.project_cache = Some((project_fp.to_string(), env_opt.clone()));
+            return Ok(env_opt);
         }
 
         let expr = build_flake_shell_expr(
@@ -457,11 +460,10 @@ impl NixEnvironment {
             resolved.devshell_attr.as_deref(),
             Some(NO_DEVSHELL_SENTINEL),
         );
-        let flake_path = resolved
-            .project_flake_dir
-            .as_ref()
-            .map(|d| d.join("flake.nix").display().to_string())
-            .unwrap_or_else(|| proj_uri.to_string());
+        let flake_path = resolved.project_flake_dir.as_ref().map_or_else(
+            || proj_uri.to_string(),
+            |d| d.join("flake.nix").display().to_string(),
+        );
         match self
             .run_print_dev_env_json(
                 PrintDevEnvTarget {
@@ -587,6 +589,7 @@ impl NixEnvironment {
         self.materialize_with_cancel(cwd, None).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn materialize_with_cancel(
         &self,
         cwd: Option<&str>,

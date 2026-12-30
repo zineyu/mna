@@ -129,7 +129,7 @@ impl GenAiModel {
         })
     }
 
-    fn build_request(&self, messages: &[Message], tools: &[ToolDefinition]) -> Result<ChatRequest> {
+    fn build_request(&self, messages: &[Message], tools: &[ToolDefinition]) -> ChatRequest {
         let mut system_parts = Vec::new();
         let mut chat_messages = Vec::new();
         for message in messages {
@@ -215,18 +215,19 @@ impl GenAiModel {
             request = request.with_tools(genai_tools);
         }
 
-        Ok(request)
+        request
     }
 }
 
 #[async_trait]
 impl Model for GenAiModel {
+    #[allow(clippy::too_many_lines)]
     async fn query(
         &mut self,
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> Result<ModelResponse> {
-        let request = self.build_request(messages, tools)?;
+        let request = self.build_request(messages, tools);
         let model = ModelIden::new(self.adapter_kind, self.config.model_name.clone());
         let attempts = self.config.max_retries.max(1);
 
@@ -249,8 +250,7 @@ impl Model for GenAiModel {
                         let base_ms = ((1u64 << attempt.min(3)).min(8)) * 1000;
                         let jitter_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| (d.subsec_nanos() as u64) % 500)
-                            .unwrap_or(0);
+                            .map_or(0, |d| (u64::from(d.subsec_nanos())) % 500);
                         tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
                         continue;
                     }
@@ -265,15 +265,16 @@ impl Model for GenAiModel {
             (None, None) => return Err(anyhow!("model request failed")),
         };
 
-        let prompt_tokens = response.usage.prompt_tokens.unwrap_or(0).max(0) as u64;
-        let cached_tokens = response
-            .usage
-            .prompt_tokens_details
-            .as_ref()
-            .and_then(|d| d.cached_tokens)
-            .unwrap_or(0)
-            .max(0) as u64;
-        let completion_tokens = response.usage.completion_tokens.unwrap_or(0).max(0) as u64;
+        let prompt_tokens = nonnegative_u64(response.usage.prompt_tokens.unwrap_or(0));
+        let cached_tokens = nonnegative_u64(
+            response
+                .usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+        );
+        let completion_tokens = nonnegative_u64(response.usage.completion_tokens.unwrap_or(0));
 
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -365,4 +366,8 @@ impl Model for GenAiModel {
         self.completion_tokens = stats.completion_tokens;
         self.cost = stats.cost;
     }
+}
+
+fn nonnegative_u64(value: i32) -> u64 {
+    u64::try_from(value.max(0)).unwrap_or(0)
 }

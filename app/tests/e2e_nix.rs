@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires live nix daemon"]
+#[allow(clippy::too_many_lines)]
 async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();

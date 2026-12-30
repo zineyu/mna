@@ -77,6 +77,7 @@ fn spawn_cancel_listener() -> tokio::sync::watch::Receiver<bool> {
     rx
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn execute(args: RunArgs) -> Result<i32> {
     if args.cost_limit > 0.0
         && args.input_cost_per_million == 0.0

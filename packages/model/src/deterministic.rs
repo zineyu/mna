@@ -107,13 +107,7 @@ impl Model for DeterministicModel {
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> Result<ModelResponse> {
-        let step = if !self.config.steps.is_empty() {
-            self.config
-                .steps
-                .get(self.n_calls)
-                .cloned()
-                .ok_or_else(|| anyhow!("DeterministicModel ran out of scripted steps"))?
-        } else {
+        let step = if self.config.steps.is_empty() {
             let content = self
                 .config
                 .outputs
@@ -121,6 +115,12 @@ impl Model for DeterministicModel {
                 .cloned()
                 .ok_or_else(|| anyhow!("DeterministicModel ran out of scripted outputs"))?;
             DeterministicStep::text(content)
+        } else {
+            self.config
+                .steps
+                .get(self.n_calls)
+                .cloned()
+                .ok_or_else(|| anyhow!("DeterministicModel ran out of scripted steps"))?
         };
         self.recorded_messages.push(messages.to_vec());
         self.recorded_tools.push(tools.to_vec());

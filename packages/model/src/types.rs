@@ -129,6 +129,8 @@ pub trait Model: Send {
     fn restore_stats(&mut self, _stats: &ModelStats) {}
 }
 
+// Token 数转 f64 在 2^53 以内精确，实际会话远达不到该量级。
+#[allow(clippy::cast_precision_loss)]
 pub fn compute_cost(
     prompt_tokens: u64,
     cached_tokens: u64,

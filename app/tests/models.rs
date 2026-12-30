@@ -119,7 +119,7 @@ async fn openai_compatible_model_and_retry() {
     );
 
     assert_eq!(res.content, "```bash\necho hi\n```");
-    assert!(res.tool_calls.is_empty());
+    assert_eq!(res.tool_calls, Vec::new());
     let stats = model.stats();
     assert_eq!(stats.n_calls, 1);
     assert_eq!(stats.prompt_tokens, 1000);
@@ -239,7 +239,7 @@ async fn openai_tool_calling_round_trip() {
             tool_name: None,
             reasoning_content: None,
             thought_signatures: Vec::new(),
-            extra: Default::default(),
+            extra: serde_json::Map::default(),
         },
         Message {
             role: Role::Tool,
@@ -250,7 +250,7 @@ async fn openai_tool_calling_round_trip() {
             tool_name: Some("bash".to_string()),
             reasoning_content: None,
             thought_signatures: Vec::new(),
-            extra: Default::default(),
+            extra: serde_json::Map::default(),
         },
     ];
 
@@ -263,7 +263,7 @@ async fn openai_tool_calling_round_trip() {
 
     let req = handle.join().unwrap();
     let body: Value = serde_json::from_str(req[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert!(body["tools"].as_array().unwrap().len() == 1);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
     assert_eq!(body["tools"][0]["function"]["name"], "bash");
     assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "prev_1");
     assert_eq!(body["messages"][2]["role"], "tool");

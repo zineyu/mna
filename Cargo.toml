@@ -25,3 +25,10 @@ mini-nix-agent-env = { path = "packages/env" }
 mini-nix-agent-model = { path = "packages/model" }
 mini-nix-agent-agent = { path = "packages/agent" }
 mini-nix-agent-trajectory = { path = "packages/trajectory" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# 公共 API 不强制补全所有 Errors 文档，也不为每个纯函数加 #[must_use]。
+missing_errors_doc = "allow"
+must_use_candidate = "allow"

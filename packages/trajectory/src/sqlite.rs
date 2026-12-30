@@ -13,8 +13,7 @@ use crate::{LoadedTrajectory, SessionSummary};
 fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 pub struct SqliteTrajectoryStore {
@@ -31,7 +30,7 @@ impl SqliteTrajectoryStore {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db: {}", path.display()))?;
         conn.execute_batch(
-            r#"
+            r"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
@@ -70,7 +69,7 @@ impl SqliteTrajectoryStore {
                 ON sessions(project_root, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sessions_updated
                 ON sessions(updated_at DESC);
-            "#,
+            ",
         )
         .context("failed to initialize sqlite trajectory schema")?;
 
@@ -90,12 +89,12 @@ impl SqliteTrajectoryStore {
             .context("failed to serialize default model stats")?;
         self.conn
             .execute(
-                r#"
+                r"
                 INSERT INTO sessions (
                     id, task, project_root, exit_status, result,
                     model_stats_json, environment_json, created_at, updated_at
                 ) VALUES (?1, ?2, ?3, 'Running', '', ?4, ?5, ?6, ?6)
-                "#,
+                ",
                 params![session_id, task, project_root, stats_json, env_json, now],
             )
             .with_context(|| format!("failed to create session '{session_id}'"))?;
@@ -131,16 +130,16 @@ impl SqliteTrajectoryStore {
             .unchecked_transaction()
             .context("failed to start sqlite transaction")?;
         tx.execute(
-            r#"
+            r"
             INSERT OR REPLACE INTO messages (
                 session_id, seq, role, content, timestamp,
                 tool_calls_json, tool_call_id, tool_name,
                 reasoning_content, thought_signatures_json, extra_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            "#,
+            ",
             params![
                 session_id,
-                seq as i64,
+                i64::try_from(seq).context("message sequence exceeds i64")?,
                 message.role.as_str(),
                 message.content,
                 message.timestamp,
@@ -185,25 +184,26 @@ impl SqliteTrajectoryStore {
         let stats_json = serde_json::to_string(stats).context("failed to serialize model stats")?;
         self.conn
             .execute(
-                r#"
+                r"
                 UPDATE sessions
                 SET exit_status = ?2, result = ?3, model_stats_json = ?4, updated_at = ?5
                 WHERE id = ?1
-                "#,
+                ",
                 params![session_id, exit_status, result, stats_json, now],
             )
             .with_context(|| format!("failed to finish session '{session_id}'"))?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn load_session(&self, session_id: &str) -> Result<LoadedTrajectory> {
         let row: Option<(String, String, String, String, String, String)> = self
             .conn
             .query_row(
-                r#"
+                r"
                 SELECT task, project_root, exit_status, result, model_stats_json, environment_json
                 FROM sessions WHERE id = ?1
-                "#,
+                ",
                 params![session_id],
                 |r| {
                     Ok((
@@ -228,13 +228,13 @@ impl SqliteTrajectoryStore {
         let mut stmt = self
             .conn
             .prepare(
-                r#"
+                r"
                 SELECT role, content, timestamp, tool_calls_json, tool_call_id, tool_name,
                        reasoning_content, thought_signatures_json, extra_json
                 FROM messages
                 WHERE session_id = ?1
                 ORDER BY seq ASC
-                "#,
+                ",
             )
             .context("failed to prepare messages query")?;
 
@@ -338,7 +338,7 @@ impl SqliteTrajectoryStore {
         project_root: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionSummary>> {
-        let limit = limit.max(1) as i64;
+        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SessionSummary> {
             let stats_json: String = r.get(4)?;
             let stats: ModelStats = serde_json::from_str(&stats_json).unwrap_or_default();
@@ -351,42 +351,39 @@ impl SqliteTrajectoryStore {
                 model_name: stats.model_name,
                 n_calls: stats.n_calls,
                 cost: stats.cost,
-                message_count: message_count.max(0) as usize,
+                message_count: usize::try_from(message_count.max(0)).unwrap_or(0),
                 created_at: r.get(6)?,
                 updated_at: r.get(7)?,
             })
         };
 
-        let items = match project_root {
-            Some(root) => {
-                let mut stmt = self.conn.prepare(
-                    r#"
-                    SELECT s.id, s.task, s.project_root, s.exit_status, s.model_stats_json,
-                           (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-                           s.created_at, s.updated_at
-                    FROM sessions s
-                    WHERE s.project_root = ?1
-                    ORDER BY s.updated_at DESC
-                    LIMIT ?2
-                    "#,
-                )?;
-                let rows = stmt.query_map(params![root, limit], map_row)?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            }
-            None => {
-                let mut stmt = self.conn.prepare(
-                    r#"
-                    SELECT s.id, s.task, s.project_root, s.exit_status, s.model_stats_json,
-                           (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-                           s.created_at, s.updated_at
-                    FROM sessions s
-                    ORDER BY s.updated_at DESC
-                    LIMIT ?1
-                    "#,
-                )?;
-                let rows = stmt.query_map(params![limit], map_row)?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            }
+        let items = if let Some(root) = project_root {
+            let mut stmt = self.conn.prepare(
+                r"
+                SELECT s.id, s.task, s.project_root, s.exit_status, s.model_stats_json,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+                       s.created_at, s.updated_at
+                FROM sessions s
+                WHERE s.project_root = ?1
+                ORDER BY s.updated_at DESC
+                LIMIT ?2
+                ",
+            )?;
+            let rows = stmt.query_map(params![root, limit], map_row)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                r"
+                SELECT s.id, s.task, s.project_root, s.exit_status, s.model_stats_json,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+                       s.created_at, s.updated_at
+                FROM sessions s
+                ORDER BY s.updated_at DESC
+                LIMIT ?1
+                ",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         Ok(items)
     }

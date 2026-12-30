@@ -12,9 +12,7 @@ use crate::trajectory::default_db_path;
 
 pub(crate) fn resolve_db_path(explicit: Option<PathBuf>, agent_dir: Option<&Path>) -> PathBuf {
     explicit.unwrap_or_else(|| {
-        let dir = agent_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(default_agent_dir);
+        let dir = agent_dir.map_or_else(default_agent_dir, Path::to_path_buf);
         default_db_path(&dir)
     })
 }

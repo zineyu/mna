@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -248,8 +249,8 @@ pub fn merge_dev_envs(project: Option<&DevEnvJson>, agent: &DevEnvJson) -> DevEn
                 (Some(p), Some(a)) => DevEnvVar::Exported {
                     value: merge_space_flags(p, a),
                 },
-                (Some(_), None) => pv.cloned().unwrap(),
-                (None, Some(_)) => av.cloned().unwrap(),
+                (Some(_), None) => pv.cloned().unwrap_or(DevEnvVar::Unknown),
+                (None, Some(_)) => av.cloned().unwrap_or(DevEnvVar::Unknown),
                 (None, None) => av.or(pv).cloned().unwrap_or(DevEnvVar::Unknown),
             }
         } else if key == "shellHook" {
@@ -286,22 +287,22 @@ pub fn render_dev_env_script(env: &DevEnvJson) -> String {
         }
         match var {
             DevEnvVar::Exported { value } => {
-                out.push_str(&format!("{name}={}\n", shell_single_quote(value)));
-                out.push_str(&format!("export {name}\n"));
+                let _ = writeln!(out, "{name}={}", shell_single_quote(value));
+                let _ = writeln!(out, "export {name}");
             }
             DevEnvVar::Var { value } => {
-                out.push_str(&format!("{name}={}\n", shell_single_quote(value)));
+                let _ = writeln!(out, "{name}={}", shell_single_quote(value));
             }
             DevEnvVar::Array { value } => {
                 let items: Vec<String> = value.iter().map(|s| shell_single_quote(s)).collect();
-                out.push_str(&format!("declare -a {name}=({})\n", items.join(" ")));
+                let _ = writeln!(out, "declare -a {name}=({})", items.join(" "));
             }
             DevEnvVar::Associative { value } => {
                 let items: Vec<String> = value
                     .iter()
                     .map(|(k, v)| format!("[{}]={}", shell_single_quote(k), shell_single_quote(v)))
                     .collect();
-                out.push_str(&format!("declare -A {name}=({})\n", items.join(" ")));
+                let _ = writeln!(out, "declare -A {name}=({})", items.join(" "));
             }
             DevEnvVar::Unknown => {}
         }
@@ -311,7 +312,7 @@ pub fn render_dev_env_script(env: &DevEnvJson) -> String {
         if !is_valid_bash_ident(name) {
             continue;
         }
-        out.push_str(&format!("{name} ()\n{{\n{body}\n}}\n"));
+        let _ = writeln!(out, "{name} ()\n{{\n{body}\n}}");
     }
 
     out.push_str("PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n");

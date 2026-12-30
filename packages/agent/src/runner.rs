@@ -49,6 +49,7 @@ impl Agent {
         }
     }
 
+    #[must_use]
     pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
         self.cancel = Some(cancel);
         self
@@ -185,6 +186,8 @@ impl Agent {
         Ok(())
     }
 
+    // 剩余时间始终为正，向上取整后转为 u64 表示秒数。
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn effective_timeout(&self) -> Option<u64> {
         if self.config.wall_time_limit_seconds <= 0.0 {
             return None;
@@ -301,7 +304,7 @@ impl Agent {
             res = self.model.query(&self.messages, &tools) => {
                 res.map_err(StepError::Fatal)?
             }
-            _ = async {
+            () = async {
                 match cancel_rx.as_mut() {
                     Some(rx) => {
                         if *rx.borrow() {
@@ -312,7 +315,7 @@ impl Agent {
                                 return;
                             }
                         }
-                        std::future::pending::<()>().await
+                        std::future::pending::<()>().await;
                     }
                     None => std::future::pending::<()>().await,
                 }

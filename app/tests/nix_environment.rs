@@ -38,11 +38,11 @@ fn git_init_and_commit(dir: &Path, files: &[(&str, &str)]) {
 #[test]
 fn per_project_flake_path_shared_across_subdirs_and_unique_per_repo() {
     let agent_tmp = TempDir::new().unwrap();
-    let repo_a_parent = TempDir::new().unwrap();
-    let repo_b_parent = TempDir::new().unwrap();
+    let alpha_parent = TempDir::new().unwrap();
+    let beta_parent = TempDir::new().unwrap();
 
-    let repo_a = repo_a_parent.path().join("myproj");
-    let repo_b = repo_b_parent.path().join("myproj");
+    let repo_a = alpha_parent.path().join("myproj");
+    let repo_b = beta_parent.path().join("myproj");
     std::fs::create_dir_all(repo_a.join("sub/nested")).unwrap();
     std::fs::create_dir_all(&repo_b).unwrap();
 
@@ -193,6 +193,7 @@ fn prepare_json_command_uses_print_dev_env_json_and_scrubs_secrets() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn dev_env_json_merge_handles_paths_hooks_flags_toolchain_and_overrides() {
     let mut proj = DevEnvJson::default();
     proj.variables.insert(
@@ -441,7 +442,7 @@ async fn process_group_stdin_is_null() {
     .await
     .unwrap();
     assert_eq!(out.returncode, 0);
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, "");
 }
 
 #[tokio::test]

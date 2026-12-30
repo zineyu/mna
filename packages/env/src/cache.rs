@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::dev_env::{validate_dev_env_json_store_paths, DevEnvJson};
@@ -14,6 +15,12 @@ const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "result",
 ];
+
+#[derive(Debug, Clone)]
+pub(crate) enum CachedProjectEnv {
+    Absent,
+    Present(DevEnvJson),
+}
 
 #[derive(Debug, Clone)]
 pub struct MaterializedShell {
@@ -43,7 +50,6 @@ pub(crate) fn atomic_write_file(dest: &Path, content: &[u8]) -> std::io::Result<
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    use std::io::Write;
     tmp.write_all(content)?;
     tmp.flush()?;
     tmp.persist(dest).map_err(|e| e.error)?;
@@ -72,15 +78,18 @@ pub(crate) fn load_cached_json(path: &Path) -> Option<DevEnvJson> {
     Some(parsed)
 }
 
-pub(crate) fn load_cached_project_json(path: &Path) -> Option<Option<DevEnvJson>> {
+pub(crate) fn load_cached_project_json(path: &Path) -> Option<CachedProjectEnv> {
     let raw = std::fs::read_to_string(path).ok()?;
     let parsed: Option<DevEnvJson> = serde_json::from_str(&raw).ok()?;
-    if let Some(ref env) = parsed {
-        if !validate_dev_env_json_store_paths(env) {
-            return None;
+    match parsed {
+        Some(env) => {
+            if !validate_dev_env_json_store_paths(&env) {
+                return None;
+            }
+            Some(CachedProjectEnv::Present(env))
         }
+        None => Some(CachedProjectEnv::Absent),
     }
-    Some(parsed)
 }
 
 fn collect_flake_files_inner(root: &Path, dir: &Path, skip_dirs: &[&str], out: &mut Vec<PathBuf>) {
