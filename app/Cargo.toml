@@ -19,6 +19,7 @@ path = "src/bin/mna.rs"
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 owo-colors.workspace = true
 tokio.workspace = true

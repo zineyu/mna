@@ -190,6 +190,67 @@ async fn anthropic_model_parsing_and_system_split() {
     assert!((model.stats().cost - 0.0021).abs() < 1e-9);
 }
 
+#[tokio::test]
+async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
+    let (openai_url, openai_handle) = spawn_mock_server(vec![(
+        200,
+        r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+            .to_string(),
+    )]);
+    let mut openai = create_model(ModelConfig {
+        provider: "openai".to_string(),
+        model_name: "gpt-4o".to_string(),
+        base_url: Some(format!("{openai_url}/v1")),
+        api_key: Some("k".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    openai
+        .query(&[Message {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+            timestamp: 1.0,
+            extra: Default::default(),
+        }])
+        .await
+        .unwrap();
+    let openai_req = openai_handle.join().unwrap();
+    let openai_body: Value =
+        serde_json::from_str(openai_req[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(
+        openai_body.get("temperature").is_none(),
+        "temperature should be omitted by default, got: {openai_body}"
+    );
+
+    let (ant_url, ant_handle) = spawn_mock_server(vec![(
+        200,
+        r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":5}}"#
+            .to_string(),
+    )]);
+    let mut ant = create_model(ModelConfig {
+        provider: "anthropic".to_string(),
+        model_name: "claude-sonnet-4-20250514".to_string(),
+        base_url: Some(format!("{ant_url}/v1")),
+        api_key: Some("k".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    ant.query(&[Message {
+        role: "user".to_string(),
+        content: "hi".to_string(),
+        timestamp: 1.0,
+        extra: Default::default(),
+    }])
+    .await
+    .unwrap();
+    let ant_req = ant_handle.join().unwrap();
+    assert!(
+        ant_req[0].starts_with("POST /v1/messages HTTP/1.1"),
+        "expected /v1/messages without duplication, got: {}",
+        ant_req[0].lines().next().unwrap_or("")
+    );
+}
+
 #[test]
 fn provider_inference_from_model_name() {
     let claude = create_model(ModelConfig {
@@ -207,4 +268,31 @@ fn provider_inference_from_model_name() {
     })
     .unwrap();
     assert_eq!(gpt.stats().provider, "openai");
+}
+
+#[test]
+fn provider_inference_handles_gemini_deepseek_ollama() {
+    let gemini = create_model(ModelConfig {
+        provider: String::new(),
+        model_name: "gemini-2.5-pro".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(gemini.stats().provider, "gemini");
+
+    let deepseek = create_model(ModelConfig {
+        provider: String::new(),
+        model_name: "deepseek-chat".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(deepseek.stats().provider, "deepseek");
+
+    let ollama = create_model(ModelConfig {
+        provider: String::new(),
+        model_name: "llama3.2".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(ollama.stats().provider, "ollama");
 }

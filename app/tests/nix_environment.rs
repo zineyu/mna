@@ -3,9 +3,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use mini_nix_agent::agent::check_submission;
 use mini_nix_agent::env::{
-    ensure_project_flake_file, project_flake_path, run_process_group, Environment, ExecError,
-    NixEnvironment, NixEnvironmentConfig, DEFAULT_FLAKE_NIX,
+    ensure_project_flake_file, percent_encode_uri_path, project_flake_path, run_process_group,
+    Environment, ExecError, NixEnvironment, NixEnvironmentConfig, DEFAULT_FLAKE_NIX,
 };
 use tempfile::TempDir;
 
@@ -117,14 +118,14 @@ fn project_flake_uri_resolution_tracked_untracked_and_disabled() {
     });
     assert_eq!(
         env.resolve_shell(None).project_flake_uri.as_deref(),
-        Some(format!("path:{}", repo.display()).as_str())
+        Some(format!("path:{}", percent_encode_uri_path(&repo)).as_str())
     );
 
     // Git-tracked flake.nix -> git+file:// prefix.
     git_init_and_commit(&repo, &[("flake.nix", "{ outputs = { self }: {}; }\n")]);
     assert_eq!(
         env.resolve_shell(None).project_flake_uri.as_deref(),
-        Some(format!("git+file://{}", repo.display()).as_str())
+        Some(format!("git+file://{}", percent_encode_uri_path(&repo)).as_str())
     );
 
     // --no-flake disables merging.
@@ -152,7 +153,7 @@ fn project_flake_uri_resolution_tracked_untracked_and_disabled() {
 }
 
 #[test]
-fn build_command_merges_two_flakes_scrubs_secrets_and_applies_pure() {
+fn prepare_materialize_command_uses_print_dev_env_and_scrubs_secrets() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
     let mut host_env = BTreeMap::new();
@@ -160,6 +161,7 @@ fn build_command_merges_two_flakes_scrubs_secrets_and_applies_pure() {
     host_env.insert("ANTHROPIC_API_KEY".to_string(), "ant-secret".to_string());
     host_env.insert("MY_TOKEN".to_string(), "tok-secret".to_string());
     host_env.insert("HOME".to_string(), "/tmp/fake-home".to_string());
+    host_env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
 
     let env = NixEnvironment::new(NixEnvironmentConfig {
         cwd: repo_tmp.path().display().to_string(),
@@ -167,15 +169,12 @@ fn build_command_merges_two_flakes_scrubs_secrets_and_applies_pure() {
         pure: true,
         ..Default::default()
     });
-    let prepared = env
-        .build_command_with_host_env("echo hi", None, &host_env)
-        .unwrap();
+    let resolved = env.ensure_and_resolve(None).unwrap();
+    let prepared = env.prepare_materialize_command(&resolved, &host_env);
 
-    assert_eq!(&prepared.argv[..3], &["nix", "develop", "--impure"]);
-    assert!(prepared.argv.iter().any(|t| t == "--ignore-environment"));
+    assert_eq!(&prepared.argv[..3], &["nix", "print-dev-env", "--impure"]);
     assert!(prepared.argv.iter().any(|t| t == "--expr"));
     assert!(prepared.resolved.agent_flake_nix.is_file());
-    assert!(prepared.resolved.agent_flake_nix.ends_with("flake.nix"));
     assert!(prepared
         .merge_expr
         .contains("agentFlake = builtins.getFlake \"path:"));
@@ -190,7 +189,32 @@ fn build_command_merges_two_flakes_scrubs_secrets_and_applies_pure() {
 }
 
 #[test]
-fn process_group_timeout_kills_descendants() {
+fn pure_env_filtering_keeps_only_allowed_vars() {
+    let env = NixEnvironment::new(NixEnvironmentConfig {
+        pure: true,
+        ..Default::default()
+    });
+    let mut host_env = BTreeMap::new();
+    host_env.insert("HOME".to_string(), "/tmp/home".to_string());
+    host_env.insert("USER".to_string(), "alice".to_string());
+    host_env.insert("RANDOM_HOST_VAR".to_string(), "leak".to_string());
+    host_env.insert("OPENAI_API_KEY".to_string(), "sk-secret".to_string());
+
+    let pure_env = env.build_host_env(&host_env, true);
+    assert_eq!(pure_env.get("HOME").map(String::as_str), Some("/tmp/home"));
+    assert_eq!(pure_env.get("USER").map(String::as_str), Some("alice"));
+    assert!(!pure_env.contains_key("RANDOM_HOST_VAR"));
+    assert!(!pure_env.contains_key("OPENAI_API_KEY"));
+}
+
+#[test]
+fn uri_percent_encoding_handles_spaces_and_special_chars() {
+    let encoded = percent_encode_uri_path(Path::new("/tmp/my proj/100%#a?b"));
+    assert_eq!(encoded, "/tmp/my%20proj/100%25%23a%3Fb");
+}
+
+#[tokio::test]
+async fn process_group_timeout_kills_descendants() {
     let tmp = TempDir::new().unwrap();
     let pid_file = tmp.path().join("child.pid");
     let script = format!(
@@ -200,7 +224,9 @@ fn process_group_timeout_kills_descendants() {
     let argv = vec!["bash".to_string(), "-c".to_string(), script.clone()];
     let env: BTreeMap<String, String> = std::env::vars().collect();
 
-    let err = run_process_group(&argv, &script, tmp.path(), &env, 1).unwrap_err();
+    let err = run_process_group(&argv, &script, tmp.path(), &env, 1, 64 * 1024, None)
+        .await
+        .unwrap_err();
     match err {
         ExecError::Timeout {
             timeout_secs,
@@ -218,14 +244,59 @@ fn process_group_timeout_kills_descendants() {
         .trim()
         .parse()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let alive = unsafe { libc::kill(child_pid, 0) } == 0;
     assert!(!alive, "child process {child_pid} should have been killed");
 }
 
-#[test]
+#[tokio::test]
+async fn process_group_stdin_is_null() {
+    let tmp = TempDir::new().unwrap();
+    let argv = vec!["bash".to_string(), "-c".to_string(), "cat".to_string()];
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let out = run_process_group(&argv, "cat", tmp.path(), &env, 2, 64 * 1024, None)
+        .await
+        .unwrap();
+    assert_eq!(out.returncode, 0);
+    assert!(out.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn process_group_bounded_output_truncates_huge_stream() {
+    let tmp = TempDir::new().unwrap();
+    let cmd = "printf 'HEAD-%04096d-TAIL' 0";
+    let argv = vec!["bash".to_string(), "-c".to_string(), cmd.to_string()];
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let out = run_process_group(&argv, cmd, tmp.path(), &env, 5, 512, None)
+        .await
+        .unwrap();
+    assert_eq!(out.returncode, 0);
+    assert!(out.truncated_stdout_bytes > 0);
+    assert!(out.stdout.contains("HEAD-"));
+    assert!(out.stdout.contains("-TAIL"));
+    assert!(out.stdout.contains("[truncated "));
+    assert!(out.stdout.len() < 600);
+}
+
+#[tokio::test]
+async fn process_group_separates_stdout_and_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let cmd = "echo out_line && echo err_line >&2";
+    let argv = vec!["bash".to_string(), "-c".to_string(), cmd.to_string()];
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let out = run_process_group(&argv, cmd, tmp.path(), &env, 5, 64 * 1024, None)
+        .await
+        .unwrap();
+    assert_eq!(out.returncode, 0);
+    assert_eq!(out.stdout.trim(), "out_line");
+    assert_eq!(out.stderr.trim(), "err_line");
+    assert!(out.combined_output().contains("out_line"));
+    assert!(out.combined_output().contains("err_line"));
+}
+
+#[tokio::test]
 #[ignore = "requires live nix daemon"]
-fn live_dedicated_flake_standalone() {
+async fn live_dedicated_flake_standalone() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
     let env = NixEnvironment::new(NixEnvironmentConfig {
@@ -240,15 +311,16 @@ fn live_dedicated_flake_standalone() {
             None,
             None,
         )
+        .await
         .unwrap();
-    assert_eq!(res.returncode, 0, "output: {}", res.output);
-    assert!(res.output.contains("\"standalone\": true"));
-    assert!(res.output.contains("PAGER=cat"));
+    assert_eq!(res.returncode, 0, "output: {}", res.combined_output());
+    assert!(res.stdout.contains("\"standalone\": true"));
+    assert!(res.stdout.contains("PAGER=cat"));
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires live nix daemon"]
-fn live_merge_project_and_agent_flakes_with_pure_isolation() {
+async fn live_merge_project_and_agent_flakes_with_pure_isolation() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
     let repo = std::fs::canonicalize(repo_tmp.path()).unwrap();
@@ -321,35 +393,25 @@ fn live_merge_project_and_agent_flakes_with_pure_isolation() {
             None,
             None,
         )
+        .await
         .unwrap();
-    assert_eq!(res.returncode, 0, "output: {}", res.output);
-    assert!(res.output.contains("/bin/hello"), "output: {}", res.output);
-    assert!(res.output.contains("/bin/jq"), "output: {}", res.output);
-    assert!(
-        res.output.contains("FLAKE=from_project_flake"),
-        "output: {}",
-        res.output
-    );
-    assert!(
-        res.output.contains("AGENT=from_agent_flake"),
-        "output: {}",
-        res.output
-    );
-    assert!(
-        res.output.contains("SHARED=agent_value"),
-        "output: {}",
-        res.output
-    );
-    assert!(res.output.contains("PAGER=cat"), "output: {}", res.output);
-    assert!(res.output.contains("PH=1"), "output: {}", res.output);
-    assert!(res.output.contains("AH=1"), "output: {}", res.output);
-    assert!(res.output.contains("KEY=[]"), "output: {}", res.output);
-    assert!(res.output.contains("HOST=[]"), "output: {}", res.output);
+    let out = res.combined_output();
+    assert_eq!(res.returncode, 0, "output: {out}");
+    assert!(out.contains("/bin/hello"), "output: {out}");
+    assert!(out.contains("/bin/jq"), "output: {out}");
+    assert!(out.contains("FLAKE=from_project_flake"), "output: {out}");
+    assert!(out.contains("AGENT=from_agent_flake"), "output: {out}");
+    assert!(out.contains("SHARED=agent_value"), "output: {out}");
+    assert!(out.contains("PAGER=cat"), "output: {out}");
+    assert!(out.contains("PH=1"), "output: {out}");
+    assert!(out.contains("AH=1"), "output: {out}");
+    assert!(out.contains("KEY=[]"), "output: {out}");
+    assert!(out.contains("HOST=[]"), "output: {out}");
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires live nix daemon"]
-fn live_project_flake_without_devshells_falls_back_to_agent_flake() {
+async fn live_project_flake_without_devshells_falls_back_to_agent_flake() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
     let repo = std::fs::canonicalize(repo_tmp.path()).unwrap();
@@ -360,7 +422,119 @@ fn live_project_flake_without_devshells_falls_back_to_agent_flake() {
         agent_dir: Some(agent_tmp.path().to_path_buf()),
         ..Default::default()
     });
-    let res = env.execute("jq -n '{fallback: true}'", None, None).unwrap();
-    assert_eq!(res.returncode, 0, "output: {}", res.output);
-    assert!(res.output.contains("\"fallback\": true"));
+    let res = env
+        .execute("jq -n '{fallback: true}'", None, None)
+        .await
+        .unwrap();
+    assert_eq!(res.returncode, 0, "output: {}", res.combined_output());
+    assert!(res.stdout.contains("\"fallback\": true"));
+}
+
+#[tokio::test]
+#[ignore = "requires live nix daemon"]
+async fn live_materialized_env_caches_across_commands_and_isolates_hook_output() {
+    let agent_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+
+    let env = NixEnvironment::new(NixEnvironmentConfig {
+        cwd: repo_tmp.path().display().to_string(),
+        agent_dir: Some(agent_tmp.path().to_path_buf()),
+        disable_flake: true,
+        ..Default::default()
+    });
+    let resolved = env.ensure_and_resolve(None).unwrap();
+    std::fs::write(
+        &resolved.agent_flake_nix,
+        r#"{
+  inputs.nixpkgs.url = "nixpkgs";
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+    in {
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShell {
+          packages = [ pkgs.coreutils ];
+          shellHook = ''
+            echo "NOISY_HOOK_BANNER"
+          '';
+        };
+      });
+    };
+}
+"#,
+    )
+    .unwrap();
+
+    let first = env.execute("echo hello", None, None).await.unwrap();
+    assert_eq!(first.returncode, 0);
+    assert_eq!(first.stdout.trim(), "hello");
+    assert!(!first.stdout.contains("NOISY_HOOK_BANNER"));
+    assert!(first.hook_output.contains("NOISY_HOOK_BANNER"));
+    assert_eq!(env.materialize_count().await, 1);
+
+    let second = env
+        .execute(
+            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo done",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(env.materialize_count().await, 1);
+    assert_eq!(check_submission(&second).as_deref(), Some("done\n"));
+}
+
+#[tokio::test]
+#[ignore = "requires live nix daemon"]
+async fn live_broken_agent_flake_falls_back_to_lkg_and_recovers() {
+    let agent_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+
+    let env = NixEnvironment::new(NixEnvironmentConfig {
+        cwd: repo_tmp.path().display().to_string(),
+        agent_dir: Some(agent_tmp.path().to_path_buf()),
+        disable_flake: true,
+        ..Default::default()
+    });
+    let resolved = env.ensure_and_resolve(None).unwrap();
+    let original = std::fs::read_to_string(&resolved.agent_flake_nix).unwrap();
+
+    // Populate LKG.
+    let ok1 = env.execute("echo lkg_ok", None, None).await.unwrap();
+    assert_eq!(ok1.returncode, 0);
+    assert!(ok1.env_warning.is_none());
+
+    // Break dedicated flake.nix.
+    std::fs::write(&resolved.agent_flake_nix, "{ broken syntax ;;;").unwrap();
+
+    let err = env
+        .execute("echo should_fail_first", None, None)
+        .await
+        .unwrap_err();
+    match err {
+        ExecError::EnvBuildFailed { lkg_available, .. } => {
+            assert!(lkg_available, "expected LKG shell to be available");
+        }
+        other => panic!("expected EnvBuildFailed, got {other:?}"),
+    }
+
+    // Retry while flake is still broken -> executes in LKG fallback shell with warning.
+    let fallback_out = env
+        .execute("echo repaired_in_lkg", None, None)
+        .await
+        .unwrap();
+    assert_eq!(fallback_out.returncode, 0);
+    assert!(fallback_out.stdout.contains("repaired_in_lkg"));
+    assert!(fallback_out.env_warning.is_some());
+
+    // Restore valid flake.nix -> next command re-materializes cleanly without warning.
+    std::fs::write(&resolved.agent_flake_nix, original).unwrap();
+    let recovered = env
+        .execute("echo back_to_normal", None, None)
+        .await
+        .unwrap();
+    assert_eq!(recovered.returncode, 0);
+    assert!(recovered.stdout.contains("back_to_normal"));
+    assert!(recovered.env_warning.is_none());
 }

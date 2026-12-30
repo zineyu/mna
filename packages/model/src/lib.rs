@@ -7,7 +7,7 @@ use genai::adapter::AdapterKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use deterministic::DeterministicModel;
+pub use deterministic::{DeterministicModel, DeterministicModelConfig};
 pub use genai_model::GenAiModel;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ pub struct ModelConfig {
     #[serde(default = "default_model_name")]
     pub model_name: String,
     #[serde(default)]
-    pub temperature: f64,
+    pub temperature: Option<f64>,
     #[serde(default)]
     pub top_p: Option<f64>,
     #[serde(default)]
@@ -96,10 +96,6 @@ pub struct ModelConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
-    #[serde(default)]
-    pub outputs: Vec<String>,
-    #[serde(default)]
-    pub cost_per_call: f64,
 }
 
 impl Default for ModelConfig {
@@ -107,7 +103,7 @@ impl Default for ModelConfig {
         Self {
             provider: default_provider(),
             model_name: default_model_name(),
-            temperature: 0.0,
+            temperature: None,
             top_p: None,
             max_tokens: None,
             timeout: default_timeout(),
@@ -117,24 +113,25 @@ impl Default for ModelConfig {
             base_url: None,
             api_key: None,
             api_key_env: None,
-            outputs: Vec::new(),
-            cost_per_call: 0.0,
         }
     }
 }
 
 pub fn create_model(mut config: ModelConfig) -> Result<Box<dyn Model>> {
     if config.provider.trim().is_empty() {
-        config.provider = if config.model_name.to_lowercase().starts_with("claude") {
-            "anthropic".to_string()
-        } else {
-            "openai".to_string()
-        };
+        let adapter_kind = AdapterKind::from_model(&config.model_name).map_err(|e| {
+            anyhow!(
+                "failed to infer provider for model '{}': {e}",
+                config.model_name
+            )
+        })?;
+        config.provider = adapter_kind.as_lower_str().to_string();
+        return Ok(Box::new(GenAiModel::new(config, adapter_kind)?));
     }
 
     let provider = config.provider.trim().to_lowercase();
     match provider.as_str() {
-        "deterministic" => Ok(Box::new(DeterministicModel::new(config))),
+        "deterministic" => Ok(Box::new(DeterministicModel::from_outputs(vec![], 0.0))),
         "openai_compatible" | "openai-compatible" => {
             Ok(Box::new(GenAiModel::new(config, AdapterKind::OpenAI)?))
         }

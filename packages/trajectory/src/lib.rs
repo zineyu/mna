@@ -1,19 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::json;
 
-use mini_nix_agent_agent::ExitStatus;
 use mini_nix_agent_model::{Message, ModelStats};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub fn save_trajectory(
+pub fn save_trajectory<E: Serialize>(
     path: &Path,
     messages: &[Message],
     model_stats: &ModelStats,
-    env_vars: &Map<String, Value>,
-    exit_status: ExitStatus,
+    env_info: &E,
+    exit_status: &str,
     result: &str,
 ) -> Result<PathBuf> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -25,10 +25,10 @@ pub fn save_trajectory(
         "messages": messages,
         "info": {
             "version": VERSION,
-            "exit_status": exit_status.as_str(),
+            "exit_status": exit_status,
             "result": result,
             "model_stats": model_stats,
-            "environment": env_vars,
+            "environment": env_info,
         }
     });
 

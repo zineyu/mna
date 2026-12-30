@@ -48,6 +48,22 @@ pub fn detect_project_root(cwd: &Path) -> (PathBuf, bool) {
     (resolved_cwd, false)
 }
 
+fn fnv1a_64_seeded(seed: u64, parts: &[&[u8]]) -> u64 {
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = seed;
+    for part in parts {
+        for &byte in &(part.len() as u64).to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        for &byte in *part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
 fn fnv1a_64(input: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
@@ -57,6 +73,14 @@ fn fnv1a_64(input: &[u8]) -> u64 {
         hash = hash.wrapping_mul(PRIME);
     }
     hash
+}
+
+pub fn fingerprint_128_hex(parts: &[&[u8]]) -> String {
+    const SEED_A: u64 = 0xcbf29ce484222325;
+    const SEED_B: u64 = 0x84222325cbf29ce4;
+    let hi = fnv1a_64_seeded(SEED_A, parts);
+    let lo = fnv1a_64_seeded(SEED_B, parts);
+    format!("{hi:016x}{lo:016x}")
 }
 
 pub fn project_slug_and_hash(project_root: &Path) -> String {
@@ -90,6 +114,25 @@ pub fn project_flake_dir(agent_dir: &Path, project_root: &Path) -> PathBuf {
 
 pub fn project_flake_path(agent_dir: &Path, project_root: &Path) -> PathBuf {
     project_flake_dir(agent_dir, project_root).join("flake.nix")
+}
+
+/// Resolve the cache directory for materialized `dev-env` scripts.
+/// Never places cache files inside `agent_flake_dir` so `path:` flake evaluation stays clean.
+pub fn project_cache_dir(agent_flake_nix: &Path, project_root: &Path) -> PathBuf {
+    if let Some(slug_dir) = agent_flake_nix.parent() {
+        if let Some(projects_dir) = slug_dir.parent() {
+            if projects_dir.file_name().and_then(|s| s.to_str()) == Some("projects") {
+                if let Some(agent_dir) = projects_dir.parent() {
+                    if let Some(slug) = slug_dir.file_name() {
+                        return agent_dir.join("cache").join(slug);
+                    }
+                }
+            }
+        }
+    }
+    std::env::temp_dir()
+        .join("mini-nix-agent-cache")
+        .join(project_slug_and_hash(project_root))
 }
 
 /// Ensure the dedicated per-project `flake.nix` exists.

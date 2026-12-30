@@ -1,12 +1,14 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use owo_colors::OwoColorize;
 
-use crate::agent::{AgentConfig, AgentMode, DefaultAgent, InteractiveAgent};
+use crate::agent::{AgentConfig, AgentMode, DefaultAgent, ExitStatus};
 use crate::env::{ensure_project_flake_file, Environment, NixEnvironment, NixEnvironmentConfig};
+use crate::interactive::{CliEventSink, CliInteractivePolicy};
 use crate::model::{create_model, ModelConfig};
 use crate::trajectory::save_trajectory;
 
@@ -63,6 +65,9 @@ pub struct NixShellArgs {
     /// Command timeout in seconds
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
+    /// Nix environment evaluation/materialization timeout in seconds
+    #[arg(long, default_value_t = 300)]
+    pub env_build_timeout: u64,
 }
 
 impl NixShellArgs {
@@ -77,6 +82,7 @@ impl NixShellArgs {
             nixpkgs_flake: self.nixpkgs_flake.clone(),
             pure: self.pure && !self.no_pure,
             timeout: self.timeout,
+            env_build_timeout: self.env_build_timeout,
             ..Default::default()
         }
     }
@@ -119,6 +125,9 @@ pub struct RunArgs {
     /// Run without interactive confirmation
     #[arg(long)]
     pub yolo: bool,
+    /// Run in human shell mode (enter bash commands manually)
+    #[arg(long, conflicts_with_all = ["yolo", "no_interactive"])]
+    pub human: bool,
     /// Disable interactive UI
     #[arg(long)]
     pub no_interactive: bool,
@@ -212,9 +221,8 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
         }
         Commands::ShellCheck(args) => {
             let env = NixEnvironment::new(args.nix.to_config());
-            let prepared = env.build_command(&args.cmd, None)?;
-            let resolved = prepared.resolved;
-            let merge_expr = prepared.merge_expr;
+            let mat = env.materialize(None).await?;
+            let resolved = &mat.resolved;
 
             println!(
                 "{} {}",
@@ -237,22 +245,42 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             }
             println!("{} {}", "Pure:".bold(), env.config.pure);
             println!("{} {}", "CWD:".bold(), resolved.exec_cwd.display());
+            println!(
+                "{} {}",
+                "Cached dev-env:".bold(),
+                mat.dev_env_script.display()
+            );
 
             if args.show_expr {
                 println!("{}", "--- Merged Nix Expression ---".dimmed());
-                println!("{merge_expr}");
+                println!("{}", mat.merge_expr);
                 println!("{}", "-----------------------------".dimmed());
             }
 
-            let out = env.execute(&args.cmd, None, None)?;
+            let out = env.execute(&args.cmd, None, None).await?;
             println!("{} {}", "Return code:".bold(), out.returncode);
-            print!("{}", out.output);
-            if !out.output.ends_with('\n') {
+            let combined = out.combined_output();
+            print!("{combined}");
+            if !combined.ends_with('\n') {
                 println!();
             }
             Ok(out.returncode)
         }
         Commands::Run(args) => {
+            if args.no_interactive && !args.yolo {
+                bail!(
+                    "--no-interactive requires --yolo; refusing to run without confirmation policy"
+                );
+            }
+
+            let mode = if args.human {
+                AgentMode::Human
+            } else if args.yolo {
+                AgentMode::Yolo
+            } else {
+                AgentMode::Confirm
+            };
+
             let model_cfg = ModelConfig {
                 provider: args.provider,
                 model_name: args.model,
@@ -265,70 +293,95 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             let agent_cfg = AgentConfig {
                 step_limit: args.step_limit,
                 cost_limit: args.cost_limit,
-                mode: if args.yolo {
-                    AgentMode::Yolo
-                } else {
-                    AgentMode::Confirm
-                },
+                mode,
                 ..Default::default()
             };
 
             let task = match args.task {
                 Some(t) => t,
-                None => tokio::task::block_in_place(|| -> Result<String> {
-                    print!("Task: ");
-                    io::stdout().flush()?;
-                    let mut buf = String::new();
-                    io::stdin().lock().read_line(&mut buf)?;
-                    Ok(buf.trim().to_string())
-                })?,
+                None => {
+                    tokio::task::spawn_blocking(|| -> Result<String> {
+                        print!("Task: ");
+                        io::stdout().flush()?;
+                        let mut buf = String::new();
+                        io::stdin().lock().read_line(&mut buf)?;
+                        Ok(buf.trim().to_string())
+                    })
+                    .await??
+                }
             };
 
             let model = create_model(model_cfg)?;
             let env: Box<dyn Environment> = Box::new(NixEnvironment::new(args.nix.to_config()));
 
-            let (run_res, messages, stats, env_vars) = if !args.no_interactive && !args.yolo {
-                let mut agent = InteractiveAgent::new(model, env, agent_cfg);
-                let res = agent.run(&task).await?;
-                let stats = agent.inner.model.stats();
-                let env_vars = agent.inner.env.template_vars();
-                (res, agent.inner.messages, stats, env_vars)
+            let mut agent = if args.no_interactive {
+                DefaultAgent::new(model, env, agent_cfg)
             } else {
-                let mut agent = DefaultAgent::new(model, env, agent_cfg);
-                let res = agent.run(&task).await?;
-                let stats = agent.model.stats();
-                let env_vars = agent.env.template_vars();
-                (res, agent.messages, stats, env_vars)
+                let confirm_exit = agent_cfg.confirm_exit;
+                DefaultAgent::with_hooks(
+                    model,
+                    env,
+                    agent_cfg,
+                    Box::new(CliInteractivePolicy::new(mode, confirm_exit)),
+                    Arc::new(CliEventSink),
+                )
             };
 
-            println!(
-                "{}",
-                format!("=== Finished ({}) ===", run_res.exit_status.as_str())
-                    .green()
-                    .bold()
-            );
-            if run_res.result.is_empty() {
-                println!("<empty>");
-            } else {
-                println!("{}", run_res.result);
-            }
+            match agent.run(&task).await {
+                Ok(run_res) => {
+                    println!(
+                        "{}",
+                        format!("=== Finished ({}) ===", run_res.exit_status.as_str())
+                            .green()
+                            .bold()
+                    );
+                    if run_res.result.is_empty() {
+                        println!("<empty>");
+                    } else {
+                        println!("{}", run_res.result);
+                    }
 
-            if let Some(out_path) = args.output {
-                let saved = save_trajectory(
-                    &out_path,
-                    &messages,
-                    &stats,
-                    &env_vars,
-                    run_res.exit_status,
-                    &run_res.result,
-                )?;
-                println!(
-                    "{}",
-                    format!("Saved trajectory to {}", saved.display()).dimmed()
-                );
-            }
+                    if let Some(out_path) = args.output {
+                        let stats = agent.model.stats();
+                        let env_info = agent.env.env_info();
+                        let saved = save_trajectory(
+                            &out_path,
+                            &agent.messages,
+                            &stats,
+                            &env_info,
+                            run_res.exit_status.as_str(),
+                            &run_res.result,
+                        )?;
+                        println!(
+                            "{}",
+                            format!("Saved trajectory to {}", saved.display()).dimmed()
+                        );
+                    }
 
-            Ok(0)
+                    Ok(0)
+                }
+                Err(err) => {
+                    if let Some(out_path) = args.output {
+                        let stats = agent.model.stats();
+                        let env_info = agent.env.env_info();
+                        let msg = format!("{err:#}");
+                        if let Ok(saved) = save_trajectory(
+                            &out_path,
+                            &agent.messages,
+                            &stats,
+                            &env_info,
+                            ExitStatus::Error.as_str(),
+                            &msg,
+                        ) {
+                            eprintln!(
+                                "{}",
+                                format!("Saved error trajectory to {}", saved.display()).dimmed()
+                            );
+                        }
+                    }
+                    Err(err)
+                }
+            }
         }
     }
 }

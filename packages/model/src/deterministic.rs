@@ -1,24 +1,50 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 
-use crate::{Message, Model, ModelConfig, ModelResponse, ModelStats};
+use crate::{Message, Model, ModelResponse, ModelStats};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeterministicModelConfig {
+    pub model_name: String,
+    pub outputs: Vec<String>,
+    pub cost_per_call: f64,
+}
+
+impl Default for DeterministicModelConfig {
+    fn default() -> Self {
+        Self {
+            model_name: "deterministic".to_string(),
+            outputs: Vec::new(),
+            cost_per_call: 0.0,
+        }
+    }
+}
 
 pub struct DeterministicModel {
-    pub config: ModelConfig,
+    pub config: DeterministicModelConfig,
     pub n_calls: usize,
     pub cost: f64,
     pub recorded_messages: Vec<Vec<Message>>,
 }
 
 impl DeterministicModel {
-    pub fn new(config: ModelConfig) -> Self {
+    pub fn new(config: DeterministicModelConfig) -> Self {
         Self {
             config,
             n_calls: 0,
             cost: 0.0,
             recorded_messages: Vec::new(),
         }
+    }
+
+    pub fn from_outputs(outputs: Vec<String>, cost_per_call: f64) -> Self {
+        Self::new(DeterministicModelConfig {
+            model_name: "deterministic".to_string(),
+            outputs,
+            cost_per_call,
+        })
     }
 }
 
@@ -43,7 +69,7 @@ impl Model for DeterministicModel {
 
     fn stats(&self) -> ModelStats {
         ModelStats {
-            provider: self.config.provider.clone(),
+            provider: "deterministic".to_string(),
             model_name: self.config.model_name.clone(),
             n_calls: self.n_calls,
             prompt_tokens: 0,

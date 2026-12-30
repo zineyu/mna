@@ -63,3 +63,12 @@ pub const DEFAULT_TIMEOUT_TEMPLATE: &str = r#"The last command timed out after {
 
 Please retry with a faster command, narrow your scope, or avoid commands that wait for interactive input.
 "#;
+
+pub const DEFAULT_ENV_ERROR_TEMPLATE: &str = r#"Your dedicated Nix flake (`{{ agent_flake_nix }}`) failed to evaluate:
+
+<nix_error>
+{{ error }}
+</nix_error>
+
+Subsequent commands will execute in the last-known-good fallback shell so you can inspect and repair `{{ agent_flake_nix }}`. Please fix the error in `{{ agent_flake_nix }}` and retry.
+"#;

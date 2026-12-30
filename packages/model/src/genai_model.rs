@@ -29,8 +29,11 @@ fn env_nonempty(name: &str) -> Option<String> {
 
 fn resolve_base_url(config: &ModelConfig, adapter_kind: AdapterKind) -> Option<String> {
     let env_name = match adapter_kind {
-        AdapterKind::OpenAI => Some("OPENAI_BASE_URL"),
+        AdapterKind::OpenAI | AdapterKind::OpenAIResp => Some("OPENAI_BASE_URL"),
         AdapterKind::Anthropic => Some("ANTHROPIC_BASE_URL"),
+        AdapterKind::Gemini => Some("GEMINI_BASE_URL"),
+        AdapterKind::DeepSeek => Some("DEEPSEEK_BASE_URL"),
+        AdapterKind::Ollama => Some("OLLAMA_HOST"),
         _ => None,
     };
     let raw = config
@@ -40,7 +43,13 @@ fn resolve_base_url(config: &ModelConfig, adapter_kind: AdapterKind) -> Option<S
         .or_else(|| env_name.and_then(env_nonempty))?;
     let trimmed = raw.trim_end_matches('/');
     Some(match adapter_kind {
-        AdapterKind::Anthropic => format!("{trimmed}/v1/"),
+        AdapterKind::Anthropic => {
+            if trimmed.ends_with("/v1") {
+                format!("{trimmed}/")
+            } else {
+                format!("{trimmed}/v1/")
+            }
+        }
         _ => format!("{trimmed}/"),
     })
 }
@@ -88,7 +97,10 @@ impl GenAiModel {
             .build()
             .context("failed to build genai client")?;
 
-        let mut options = ChatOptions::default().with_temperature(config.temperature);
+        let mut options = ChatOptions::default();
+        if let Some(temperature) = config.temperature {
+            options = options.with_temperature(temperature);
+        }
         if let Some(max_tokens) = config.max_tokens {
             options = options.with_max_tokens(max_tokens);
         }

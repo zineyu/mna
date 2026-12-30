@@ -2,7 +2,7 @@ use std::process::Command;
 
 use mini_nix_agent::agent::{AgentConfig, DefaultAgent, ExitStatus};
 use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig};
-use mini_nix_agent::model::{DeterministicModel, ModelConfig};
+use mini_nix_agent::model::{DeterministicModel, DeterministicModelConfig};
 use tempfile::TempDir;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -59,8 +59,7 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     assert!(resolved.agent_flake_nix.ends_with("flake.nix"));
     let flake_path_str = resolved.agent_flake_nix.display().to_string();
 
-    let model = Box::new(DeterministicModel::new(ModelConfig {
-        provider: "deterministic".to_string(),
+    let model = Box::new(DeterministicModel::new(DeterministicModelConfig {
         model_name: "deterministic".to_string(),
         outputs: vec![
             "Check merged env.\n```bash\necho \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\"\n```"
@@ -71,7 +70,7 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
             "Verify updated flake shell and submit.\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"\n```"
                 .to_string(),
         ],
-        ..Default::default()
+        cost_per_call: 0.0,
     }));
 
     let mut agent = DefaultAgent::new(model, Box::new(nix_env), AgentConfig::default());

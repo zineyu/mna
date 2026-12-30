@@ -1,18 +1,20 @@
-pub mod interactive;
+pub mod policy;
 pub mod prompts;
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use minijinja::{Environment as JinjaEnv, UndefinedBehavior};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use mini_nix_agent_env::{Environment, ExecError, ExecOutput};
+use mini_nix_agent_env::{Environment, ExecError, ExecOutput, OutputChunkCallback};
 use mini_nix_agent_model::{Message, Model};
 
-pub use interactive::InteractiveAgent;
+pub use policy::{ActionPolicy, AgentEvent, EventSink, NoopEventSink, PolicyDecision, YoloPolicy};
 
 pub const SUBMISSION_MARKER: &str = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT";
 
@@ -57,6 +59,8 @@ pub struct AgentConfig {
     pub format_error_template: String,
     #[serde(default)]
     pub timeout_template: String,
+    #[serde(default)]
+    pub env_error_template: String,
     #[serde(default = "default_action_regex")]
     pub action_regex: String,
     #[serde(default = "default_step_limit")]
@@ -81,6 +85,7 @@ impl Default for AgentConfig {
             action_observation_template: prompts::DEFAULT_ACTION_OBSERVATION_TEMPLATE.to_string(),
             format_error_template: prompts::DEFAULT_FORMAT_ERROR_TEMPLATE.to_string(),
             timeout_template: prompts::DEFAULT_TIMEOUT_TEMPLATE.to_string(),
+            env_error_template: prompts::DEFAULT_ENV_ERROR_TEMPLATE.to_string(),
             action_regex: default_action_regex(),
             step_limit: default_step_limit(),
             cost_limit: default_cost_limit(),
@@ -97,6 +102,7 @@ pub enum ExitStatus {
     Submitted,
     LimitsExceeded,
     UserExited,
+    Error,
 }
 
 impl ExitStatus {
@@ -105,6 +111,7 @@ impl ExitStatus {
             Self::Submitted => "Submitted",
             Self::LimitsExceeded => "LimitsExceeded",
             Self::UserExited => "UserExited",
+            Self::Error => "Error",
         }
     }
 }
@@ -149,11 +156,13 @@ pub fn truncate_output(text: &str, max_chars: usize) -> String {
     format!("{head_str}\n... [truncated {omitted} chars] ...\n{tail_str}")
 }
 
+/// Check whether command stdout signals task submission.
+/// Deliberately inspects `output.stdout` only (never `stderr`, `hook_output`, or `env_warning`).
 pub fn check_submission(output: &ExecOutput) -> Option<String> {
     if output.returncode != 0 {
         return None;
     }
-    let trimmed = output.output.trim_start();
+    let trimmed = output.stdout.trim_start();
     let (first_line, rest) = match trimmed.split_once('\n') {
         Some((first, r)) => (first, r),
         None => (trimmed, ""),
@@ -170,24 +179,55 @@ pub struct DefaultAgent {
     pub env: Box<dyn Environment>,
     pub config: AgentConfig,
     pub messages: Vec<Message>,
+    pub policy: Box<dyn ActionPolicy>,
+    pub sink: Arc<dyn EventSink>,
     task: String,
     start_time: Option<Instant>,
+    compiled_regex: RefCell<Option<(String, Regex)>>,
 }
 
 impl DefaultAgent {
     pub fn new(model: Box<dyn Model>, env: Box<dyn Environment>, config: AgentConfig) -> Self {
+        Self::with_hooks(
+            model,
+            env,
+            config,
+            Box::new(YoloPolicy),
+            Arc::new(NoopEventSink),
+        )
+    }
+
+    pub fn with_hooks(
+        model: Box<dyn Model>,
+        env: Box<dyn Environment>,
+        config: AgentConfig,
+        policy: Box<dyn ActionPolicy>,
+        sink: Arc<dyn EventSink>,
+    ) -> Self {
+        let compiled = RegexBuilder::new(&config.action_regex)
+            .dot_matches_new_line(true)
+            .build()
+            .ok()
+            .map(|re| (config.action_regex.clone(), re));
         Self {
             model,
             env,
             config,
             messages: Vec::new(),
+            policy,
+            sink,
             task: String::new(),
             start_time: None,
+            compiled_regex: RefCell::new(compiled),
         }
     }
 
     pub fn render_template(&self, template: &str, extra: Map<String, Value>) -> Result<String> {
-        let mut ctx = self.env.template_vars();
+        let info = self.env.env_info();
+        let mut ctx = match serde_json::to_value(&info).context("failed to serialize EnvInfo")? {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
         let stats = self.model.stats();
         ctx.insert("provider".into(), Value::String(stats.provider));
         ctx.insert("model_name".into(), Value::String(stats.model_name));
@@ -259,17 +299,37 @@ impl DefaultAgent {
         Ok(())
     }
 
+    fn effective_timeout(&self) -> Option<u64> {
+        if self.config.wall_time_limit_seconds <= 0.0 {
+            return None;
+        }
+        let start = self.start_time?;
+        let remaining = self.config.wall_time_limit_seconds - start.elapsed().as_secs_f64();
+        Some(remaining.ceil().max(1.0) as u64)
+    }
+
     pub fn parse_action(&self, content: &str) -> Result<String, StepError> {
-        let re = RegexBuilder::new(&self.config.action_regex)
-            .dot_matches_new_line(true)
-            .build()
-            .map_err(|e| {
-                StepError::Fatal(anyhow::Error::from(e).context("invalid action_regex"))
-            })?;
+        let mut cache = self.compiled_regex.borrow_mut();
+        let needs_compile = cache
+            .as_ref()
+            .is_none_or(|(pat, _)| pat != &self.config.action_regex);
+        if needs_compile {
+            let re = RegexBuilder::new(&self.config.action_regex)
+                .dot_matches_new_line(true)
+                .build()
+                .map_err(|e| {
+                    StepError::Fatal(anyhow::Error::from(e).context("invalid action_regex"))
+                })?;
+            *cache = Some((self.config.action_regex.clone(), re));
+        }
+        let re = &cache.as_ref().expect("regex compiled").1;
+
         let actions: Vec<String> = re
             .captures_iter(content)
             .filter_map(|cap| cap.get(1).map(|m| m.as_str().trim().to_string()))
             .collect();
+        drop(cache);
+
         if actions.len() == 1 {
             return Ok(actions[0].clone());
         }
@@ -284,8 +344,17 @@ impl DefaultAgent {
         Err(StepError::NonTerminating(msg))
     }
 
-    pub fn execute_command(&self, action: &str) -> Result<ExecOutput, StepError> {
-        let output = match tokio::task::block_in_place(|| self.env.execute(action, None, None)) {
+    pub async fn execute_command(&self, action: &str) -> Result<ExecOutput, StepError> {
+        let sink = Arc::clone(&self.sink);
+        let chunk_cb: OutputChunkCallback = Arc::new(move |stream, chunk| {
+            sink.on_event(AgentEvent::OutputChunk { stream, chunk });
+        });
+
+        let output = match self
+            .env
+            .execute_streaming(action, None, self.effective_timeout(), Some(chunk_cb))
+            .await
+        {
             Ok(out) => out,
             Err(ExecError::Timeout {
                 command,
@@ -307,23 +376,40 @@ impl DefaultAgent {
                     .map_err(StepError::Fatal)?;
                 return Err(StepError::NonTerminating(msg));
             }
+            Err(ExecError::EnvBuildFailed {
+                error,
+                lkg_available: true,
+            }) => {
+                self.sink.on_event(AgentEvent::EnvBuildFailed(&error));
+                let mut extra = Map::new();
+                extra.insert("error".into(), Value::String(error));
+                let msg = self
+                    .render_template(&self.config.env_error_template, extra)
+                    .map_err(StepError::Fatal)?;
+                return Err(StepError::NonTerminating(msg));
+            }
             Err(err) => return Err(StepError::Fatal(err.into())),
         };
 
-        if let Some(result) = check_submission(&output) {
-            return Err(StepError::Terminating(ExitStatus::Submitted, result));
-        }
+        self.sink.on_event(AgentEvent::CommandFinished(&output));
         Ok(output)
     }
 
     pub fn record_observation(&mut self, output: &ExecOutput) -> Result<()> {
-        let truncated = truncate_output(&output.output, self.config.max_output_chars);
+        let combined = output.combined_output();
+        let body = truncate_output(&combined, self.config.max_output_chars);
+        let formatted = if let Some(warn) = &output.env_warning {
+            format!("[Environment Warning]\n{warn}\n\n{body}")
+        } else {
+            body
+        };
+
         let mut extra = Map::new();
         extra.insert(
             "output".into(),
             json!({
                 "returncode": output.returncode,
-                "output": truncated,
+                "output": formatted,
             }),
         );
         let obs = self.render_template(&self.config.action_observation_template, extra)?;
@@ -344,13 +430,95 @@ impl DefaultAgent {
         Ok(resp.content)
     }
 
+    async fn run_side_command(&self, cmd: &str) {
+        match self.env.execute_streaming(cmd, None, None, None).await {
+            Ok(out) => self.sink.on_event(AgentEvent::SideCommandFinished(&out)),
+            Err(err) => self
+                .sink
+                .on_event(AgentEvent::SideCommandError(&err.to_string())),
+        }
+    }
+
     pub async fn run(&mut self, task: &str) -> Result<AgentRunResult> {
         self.init_run(task)?;
         loop {
             let result: Result<(), StepError> = async {
-                let content = self.query_model().await?;
-                let action = self.parse_action(&content)?;
-                let output = self.execute_command(&action)?;
+                let (action, from_human) = match self
+                    .policy
+                    .next_human_action()
+                    .await
+                    .map_err(StepError::Fatal)?
+                {
+                    Some(PolicyDecision::Execute(cmd)) => {
+                        let wrapped = format!("```bash\n{cmd}\n```");
+                        let mut extra = Map::new();
+                        extra.insert("source".into(), json!("human"));
+                        self.add_message("assistant", wrapped, extra);
+                        (cmd, true)
+                    }
+                    Some(PolicyDecision::RunSideCommand(cmd)) => {
+                        self.run_side_command(&cmd).await;
+                        return Ok(());
+                    }
+                    Some(PolicyDecision::Skip(msg)) => {
+                        return Err(StepError::NonTerminating(msg));
+                    }
+                    Some(PolicyDecision::Exit(msg)) => {
+                        return Err(StepError::Terminating(ExitStatus::UserExited, msg));
+                    }
+                    None => {
+                        let content = self.query_model().await?;
+                        self.sink.on_event(AgentEvent::AssistantResponse(&content));
+                        let proposed = self.parse_action(&content)?;
+                        (proposed, false)
+                    }
+                };
+
+                let approved_action = if from_human {
+                    action
+                } else {
+                    loop {
+                        match self
+                            .policy
+                            .review_action(&action)
+                            .await
+                            .map_err(StepError::Fatal)?
+                        {
+                            PolicyDecision::Execute(cmd) => break cmd,
+                            PolicyDecision::RunSideCommand(cmd) => {
+                                self.run_side_command(&cmd).await;
+                            }
+                            PolicyDecision::Skip(msg) => {
+                                return Err(StepError::NonTerminating(msg));
+                            }
+                            PolicyDecision::Exit(msg) => {
+                                return Err(StepError::Terminating(ExitStatus::UserExited, msg));
+                            }
+                        }
+                    }
+                };
+
+                self.sink
+                    .on_event(AgentEvent::CommandStart(&approved_action));
+                let output = self.execute_command(&approved_action).await?;
+
+                if let Some(summary) = check_submission(&output) {
+                    match self
+                        .policy
+                        .confirm_submission(&summary)
+                        .await
+                        .map_err(StepError::Fatal)?
+                    {
+                        Some(follow_up) => {
+                            self.record_observation(&output).map_err(StepError::Fatal)?;
+                            return Err(StepError::NonTerminating(follow_up));
+                        }
+                        None => {
+                            return Err(StepError::Terminating(ExitStatus::Submitted, summary));
+                        }
+                    }
+                }
+
                 self.record_observation(&output).map_err(StepError::Fatal)?;
                 Ok(())
             }
@@ -363,6 +531,10 @@ impl DefaultAgent {
                 }
                 Err(StepError::Terminating(exit_status, msg)) => {
                     self.add_message("user", msg.clone(), Map::new());
+                    self.sink.on_event(AgentEvent::Finished {
+                        exit_status,
+                        result: &msg,
+                    });
                     return Ok(AgentRunResult {
                         exit_status,
                         result: msg,

@@ -1,15 +1,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 
-use serde_json::{Map, Value};
+use async_trait::async_trait;
 
-use crate::process::{run_process_group, ExecError, ExecOutput};
+use crate::process::{run_process_group, ExecError, ExecOutput, OutputChunkCallback};
 use crate::project_shell::{
     canonicalize_lossy, default_agent_dir, detect_project_root, ensure_project_flake_file,
-    project_flake_path,
+    fingerprint_128_hex, project_cache_dir, project_flake_path, DEFAULT_FLAKE_NIX,
 };
-use crate::Environment;
+use crate::{EnvInfo, Environment};
+
+const MAX_DEV_ENV_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const DEFAULT_ENV_BUILD_TIMEOUT_SECS: u64 = 300;
+
+const WRAPPER_SCRIPT: &str = r#"__mna_dev_env="$1"
+__mna_cmd="$2"
+__mna_hook_log="$3"
+__mna_shell="$4"
+__mna_pure="$5"
+__mna_cleanup() {
+  [ -n "${NIX_BUILD_TOP:-}" ] && rm -rf -- "$NIX_BUILD_TOP" 2>/dev/null || true
+}
+trap __mna_cleanup EXIT
+set +e
+. "$__mna_dev_env" >"$__mna_hook_log" 2>&1
+__mna_src_rc=$?
+if [ "$__mna_src_rc" -ne 0 ]; then
+  cat "$__mna_hook_log" >&2
+  exit "$__mna_src_rc"
+fi
+if [ "$__mna_pure" = "1" ]; then
+  export IN_NIX_SHELL=pure
+fi
+"$__mna_shell" -c "$__mna_cmd"
+__mna_cmd_rc=$?
+exit "$__mna_cmd_rc"
+"#;
 
 pub fn default_keep_env() -> Vec<String> {
     [
@@ -51,6 +80,8 @@ pub struct NixEnvironmentConfig {
     pub extra_nix_flags: Vec<String>,
     pub quiet: bool,
     pub timeout: u64,
+    pub env_build_timeout: u64,
+    pub max_output_bytes: usize,
 }
 
 impl Default for NixEnvironmentConfig {
@@ -71,6 +102,8 @@ impl Default for NixEnvironmentConfig {
             extra_nix_flags: Vec::new(),
             quiet: true,
             timeout: 60,
+            env_build_timeout: DEFAULT_ENV_BUILD_TIMEOUT_SECS,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 }
@@ -84,6 +117,32 @@ pub struct ResolvedNixShell {
     pub agent_flake_uri: String,
     pub project_flake_uri: Option<String>,
     pub devshell_attr: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedCommand {
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub resolved: ResolvedNixShell,
+    pub merge_expr: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MaterializedShell {
+    pub fingerprint: String,
+    pub dev_env_script: PathBuf,
+    pub bash_bin: PathBuf,
+    pub resolved: ResolvedNixShell,
+    pub merge_expr: String,
+}
+
+#[derive(Debug, Default)]
+struct EnvCacheState {
+    lkg: Option<MaterializedShell>,
+    bootstrap_lkg: Option<MaterializedShell>,
+    last_failed_fingerprint: Option<String>,
+    last_failed_error: Option<String>,
+    materialize_count: usize,
 }
 
 /// Simple wildcard matcher supporting `*` and `?`.
@@ -115,6 +174,22 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Percent-encode a filesystem path for safe use in `path:` and `git+file://` URIs.
+pub fn percent_encode_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if safe {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 pub fn platform_info() -> (String, String, String) {
@@ -226,22 +301,108 @@ in
     )
 }
 
-#[derive(Debug, Clone)]
-pub struct PreparedCommand {
-    pub argv: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub resolved: ResolvedNixShell,
-    pub merge_expr: String,
+fn parse_single_quoted_value(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix(prefix)?;
+    let rest = rest.strip_prefix('\'')?;
+    let val = rest.strip_suffix('\'')?;
+    Some(val.to_string())
+}
+
+fn parse_bash_bin_from_dev_env(content: &str, host_env: &BTreeMap<String, String>) -> PathBuf {
+    let mut config_shell = None;
+    for line in content.lines() {
+        if let Some(val) = parse_single_quoted_value(line, "BASH=") {
+            let p = PathBuf::from(&val);
+            if p.is_file() {
+                return p;
+            }
+        }
+        if config_shell.is_none() {
+            if let Some(val) = parse_single_quoted_value(line, "CONFIG_SHELL=") {
+                let p = PathBuf::from(&val);
+                if p.is_file() {
+                    config_shell = Some(p);
+                }
+            }
+        }
+    }
+    if let Some(p) = config_shell {
+        return p;
+    }
+    if let Some(path_var) = host_env.get("PATH") {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join("bash");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let fallback = PathBuf::from("/bin/bash");
+    if fallback.is_file() {
+        fallback
+    } else {
+        PathBuf::from("bash")
+    }
+}
+
+fn validate_dev_env_store_paths(content: &str) -> bool {
+    for line in content.lines() {
+        if let Some(val) = parse_single_quoted_value(line, "PATH=") {
+            if val.contains('$') {
+                continue;
+            }
+            for entry in val.split(':') {
+                if entry.starts_with("/nix/store/") && !Path::new(entry).exists() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn atomic_write_file(dest: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    use std::io::Write;
+    tmp.write_all(content)?;
+    tmp.flush()?;
+    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn read_file_capped(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    if max_bytes == 0 || bytes.len() <= max_bytes {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        let mut buf = crate::process::BoundedByteBuffer::new(max_bytes);
+        buf.push(&bytes);
+        buf.finish().0
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct NixEnvironment {
     pub config: NixEnvironmentConfig,
+    cache: Arc<tokio::sync::Mutex<EnvCacheState>>,
+    cached_info: Arc<OnceLock<EnvInfo>>,
 }
 
 impl NixEnvironment {
     pub fn new(config: NixEnvironmentConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            cache: Arc::new(tokio::sync::Mutex::new(EnvCacheState::default())),
+            cached_info: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub async fn materialize_count(&self) -> usize {
+        self.cache.lock().await.materialize_count
     }
 
     pub fn resolve_cwd(&self, cwd: Option<&str>) -> PathBuf {
@@ -270,10 +431,11 @@ impl NixEnvironment {
 
     fn resolve_local_flake_uri(dir: &Path) -> String {
         let resolved = canonicalize_lossy(dir);
+        let encoded = percent_encode_uri_path(&resolved);
         if Self::is_git_tracked(&resolved, "flake.nix") {
-            format!("git+file://{}", resolved.display())
+            format!("git+file://{encoded}")
         } else {
-            format!("path:{}", resolved.display())
+            format!("path:{encoded}")
         }
     }
 
@@ -315,7 +477,8 @@ impl NixEnvironment {
 
     fn flake_dir_uri(flake_nix: &Path) -> String {
         let dir = flake_nix.parent().unwrap_or_else(|| Path::new("."));
-        format!("path:{}", canonicalize_lossy(dir).display())
+        let resolved = canonicalize_lossy(dir);
+        format!("path:{}", percent_encode_uri_path(&resolved))
     }
 
     /// Resolve paths without writing to disk.
@@ -368,40 +531,121 @@ impl NixEnvironment {
         Ok(resolved)
     }
 
-    pub fn build_command_with_host_env(
+    /// Filter host environment variables.
+    /// Always scrubs keys matching `scrub_env_patterns` unless protected by `keep_env`.
+    /// When `apply_pure` is true, keeps ONLY keys listed in `keep_env`.
+    pub fn build_host_env(
         &self,
-        command: &str,
-        cwd: Option<&str>,
         host_env: &BTreeMap<String, String>,
-    ) -> Result<PreparedCommand, ExecError> {
-        let resolved = self.ensure_and_resolve(cwd)?;
-        let merge_expr = build_merge_expr(&resolved, &self.config.nixpkgs_flake);
-
+        apply_pure: bool,
+    ) -> BTreeMap<String, String> {
         let protected: BTreeSet<&str> = self.config.keep_env.iter().map(String::as_str).collect();
-        let mut sub_env = BTreeMap::new();
+        let mut out = BTreeMap::new();
         for (key, value) in host_env {
-            let scrubbed = !protected.contains(key.as_str())
+            let is_protected = protected.contains(key.as_str());
+            let scrubbed = !is_protected
                 && self
                     .config
                     .scrub_env_patterns
                     .iter()
                     .any(|pattern| glob_match(pattern, key));
-            if !scrubbed {
-                sub_env.insert(key.clone(), value.clone());
+            if scrubbed {
+                continue;
+            }
+            if apply_pure && !is_protected {
+                continue;
+            }
+            out.insert(key.clone(), value.clone());
+        }
+        out
+    }
+
+    pub fn compute_fingerprint(&self, resolved: &ResolvedNixShell) -> String {
+        let mut owned_parts: Vec<Vec<u8>> = Vec::new();
+        owned_parts.push(
+            resolved
+                .agent_flake_nix
+                .to_string_lossy()
+                .as_bytes()
+                .to_vec(),
+        );
+
+        if let Some(agent_dir) = resolved.agent_flake_nix.parent() {
+            if let Ok(entries) = std::fs::read_dir(agent_dir) {
+                let mut files: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|entry| entry.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && (p.extension().and_then(|e| e.to_str()) == Some("nix")
+                                || p.file_name().and_then(|n| n.to_str()) == Some("flake.lock"))
+                    })
+                    .collect();
+                files.sort();
+                for path in files {
+                    if let Some(name) = path.file_name() {
+                        owned_parts.push(name.to_string_lossy().as_bytes().to_vec());
+                    }
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        owned_parts.push(bytes);
+                    }
+                }
             }
         }
 
-        let mut seen = BTreeSet::new();
-        let mut effective_keep = Vec::new();
-        for key in &self.config.keep_env {
-            if seen.insert(key.as_str()) && sub_env.contains_key(key) {
-                effective_keep.push(key.clone());
+        owned_parts.push(
+            resolved
+                .project_flake_uri
+                .as_deref()
+                .unwrap_or("none")
+                .as_bytes()
+                .to_vec(),
+        );
+        if resolved.project_flake_uri.is_some() {
+            let proj_flake = resolved.project_root.join("flake.nix");
+            if proj_flake.is_file() {
+                owned_parts.push(b"project:flake.nix".to_vec());
+                if let Ok(bytes) = std::fs::read(&proj_flake) {
+                    owned_parts.push(bytes);
+                }
+            }
+            let proj_lock = resolved.project_root.join("flake.lock");
+            if proj_lock.is_file() {
+                owned_parts.push(b"project:flake.lock".to_vec());
+                if let Ok(bytes) = std::fs::read(&proj_lock) {
+                    owned_parts.push(bytes);
+                }
             }
         }
+
+        owned_parts.push(
+            resolved
+                .devshell_attr
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec(),
+        );
+        owned_parts.push(self.config.nixpkgs_flake.as_bytes().to_vec());
+        owned_parts.push(self.config.nix_bin.as_bytes().to_vec());
+        for flag in &self.config.extra_nix_flags {
+            owned_parts.push(flag.as_bytes().to_vec());
+        }
+
+        let refs: Vec<&[u8]> = owned_parts.iter().map(Vec::as_slice).collect();
+        fingerprint_128_hex(&refs)
+    }
+
+    pub fn prepare_materialize_command(
+        &self,
+        resolved: &ResolvedNixShell,
+        host_env: &BTreeMap<String, String>,
+    ) -> PreparedCommand {
+        let merge_expr = build_merge_expr(resolved, &self.config.nixpkgs_flake);
+        let env = self.build_host_env(host_env, false);
 
         let mut argv = vec![
             self.config.nix_bin.clone(),
-            "develop".to_string(),
+            "print-dev-env".to_string(),
             "--impure".to_string(),
         ];
         if self.config.quiet {
@@ -409,99 +653,347 @@ impl NixEnvironment {
             argv.push("--no-warn-dirty".to_string());
         }
         argv.extend(self.config.extra_nix_flags.iter().cloned());
-        if self.config.pure {
-            argv.push("--ignore-environment".to_string());
-            for key in &effective_keep {
-                argv.push("--keep".to_string());
-                argv.push(key.clone());
-            }
-        }
         argv.push("--expr".to_string());
         argv.push(merge_expr.clone());
-        argv.push("--command".to_string());
-        argv.push(self.config.shell_binary.clone());
-        argv.push("-c".to_string());
-        argv.push(command.to_string());
 
-        Ok(PreparedCommand {
+        PreparedCommand {
             argv,
-            env: sub_env,
-            resolved,
+            env,
+            resolved: resolved.clone(),
             merge_expr,
+        }
+    }
+
+    fn load_valid_disk_cache(
+        cache_dir: &Path,
+        fingerprint: &str,
+        resolved: &ResolvedNixShell,
+        nixpkgs_flake: &str,
+        host_env: &BTreeMap<String, String>,
+    ) -> Option<MaterializedShell> {
+        let dev_env_script = cache_dir.join(format!("dev-env-{fingerprint}.sh"));
+        let content = std::fs::read_to_string(&dev_env_script).ok()?;
+        if content.trim().is_empty() {
+            return None;
+        }
+        if !validate_dev_env_store_paths(&content) {
+            return None;
+        }
+        let bash_bin = parse_bash_bin_from_dev_env(&content, host_env);
+        if !bash_bin.is_file() {
+            return None;
+        }
+        Some(MaterializedShell {
+            fingerprint: fingerprint.to_string(),
+            dev_env_script,
+            bash_bin,
+            resolved: resolved.clone(),
+            merge_expr: build_merge_expr(resolved, nixpkgs_flake),
         })
     }
 
-    pub fn build_command(
+    async fn run_materialize(
         &self,
-        command: &str,
-        cwd: Option<&str>,
-    ) -> Result<PreparedCommand, ExecError> {
-        let host_env: BTreeMap<String, String> = std::env::vars().collect();
-        self.build_command_with_host_env(command, cwd, &host_env)
-    }
-}
-
-impl Environment for NixEnvironment {
-    fn execute(
-        &self,
-        command: &str,
-        cwd: Option<&str>,
-        timeout: Option<u64>,
-    ) -> Result<ExecOutput, ExecError> {
-        let prepared = self.build_command(command, cwd)?;
-        run_process_group(
+        resolved: &ResolvedNixShell,
+        fingerprint: &str,
+        cache_dir: &Path,
+        host_env: &BTreeMap<String, String>,
+    ) -> Result<MaterializedShell, ExecError> {
+        let prepared = self.prepare_materialize_command(resolved, host_env);
+        let out = match run_process_group(
             &prepared.argv,
-            command,
-            &prepared.resolved.exec_cwd,
+            "nix print-dev-env",
+            &resolved.exec_cwd,
             &prepared.env,
-            timeout.unwrap_or(self.config.timeout),
+            self.config.env_build_timeout,
+            MAX_DEV_ENV_BYTES,
+            None,
         )
+        .await
+        {
+            Ok(out) => out,
+            Err(ExecError::Timeout {
+                timeout_secs,
+                partial_output,
+                ..
+            }) => {
+                let error = if partial_output.trim().is_empty() {
+                    format!("nix print-dev-env timed out after {timeout_secs} seconds")
+                } else {
+                    format!(
+                        "nix print-dev-env timed out after {timeout_secs} seconds:\n{partial_output}"
+                    )
+                };
+                return Err(ExecError::EnvBuildFailed {
+                    error,
+                    lkg_available: false,
+                });
+            }
+            Err(other) => return Err(other),
+        };
+
+        if out.returncode != 0 || out.stdout.trim().is_empty() {
+            let error = if !out.stderr.trim().is_empty() {
+                out.stderr.trim().to_string()
+            } else if !out.stdout.trim().is_empty() {
+                out.stdout.trim().to_string()
+            } else {
+                format!(
+                    "nix print-dev-env exited with status {} and empty output",
+                    out.returncode
+                )
+            };
+            return Err(ExecError::EnvBuildFailed {
+                error,
+                lkg_available: false,
+            });
+        }
+
+        let dev_env_script = cache_dir.join(format!("dev-env-{fingerprint}.sh"));
+        atomic_write_file(&dev_env_script, out.stdout.as_bytes())?;
+        let bash_bin = parse_bash_bin_from_dev_env(&out.stdout, host_env);
+
+        Ok(MaterializedShell {
+            fingerprint: fingerprint.to_string(),
+            dev_env_script,
+            bash_bin,
+            resolved: resolved.clone(),
+            merge_expr: prepared.merge_expr,
+        })
     }
 
-    fn template_vars(&self) -> Map<String, Value> {
+    async fn try_materialize_bootstrap(
+        &self,
+        resolved: &ResolvedNixShell,
+        cache_dir: &Path,
+        host_env: &BTreeMap<String, String>,
+    ) -> Option<MaterializedShell> {
+        let bootstrap_dir = cache_dir.join("bootstrap");
+        let bootstrap_flake = bootstrap_dir.join("flake.nix");
+        if std::fs::create_dir_all(&bootstrap_dir).is_err() {
+            return None;
+        }
+        if std::fs::write(&bootstrap_flake, DEFAULT_FLAKE_NIX).is_err() {
+            return None;
+        }
+        let bootstrap_resolved = ResolvedNixShell {
+            exec_cwd: resolved.exec_cwd.clone(),
+            project_root: resolved.project_root.clone(),
+            is_git_project: resolved.is_git_project,
+            agent_flake_nix: canonicalize_lossy(&bootstrap_flake),
+            agent_flake_uri: Self::flake_dir_uri(&bootstrap_flake),
+            project_flake_uri: None,
+            devshell_attr: None,
+        };
+        let fp = format!(
+            "bootstrap-{}",
+            fingerprint_128_hex(&[
+                DEFAULT_FLAKE_NIX.as_bytes(),
+                self.config.nixpkgs_flake.as_bytes(),
+            ])
+        );
+        if let Some(cached) = Self::load_valid_disk_cache(
+            cache_dir,
+            &fp,
+            &bootstrap_resolved,
+            &self.config.nixpkgs_flake,
+            host_env,
+        ) {
+            return Some(cached);
+        }
+        self.run_materialize(&bootstrap_resolved, &fp, cache_dir, host_env)
+            .await
+            .ok()
+    }
+
+    /// Materialize the merged Nix devShell into a cached `dev-env-<fp>.sh` script.
+    pub async fn materialize(&self, cwd: Option<&str>) -> Result<MaterializedShell, ExecError> {
+        let resolved = self.ensure_and_resolve(cwd)?;
+        let fp = self.compute_fingerprint(&resolved);
+        let cache_dir = project_cache_dir(&resolved.agent_flake_nix, &resolved.project_root);
+        let host_env: BTreeMap<String, String> = std::env::vars().collect();
+
+        let mut state = self.cache.lock().await;
+        if let Some(lkg) = state
+            .lkg
+            .as_ref()
+            .filter(|lkg| {
+                lkg.fingerprint == fp && lkg.dev_env_script.is_file() && lkg.bash_bin.is_file()
+            })
+            .cloned()
+        {
+            state.last_failed_fingerprint = None;
+            state.last_failed_error = None;
+            return Ok(lkg);
+        }
+
+        if let Some(cached) = Self::load_valid_disk_cache(
+            &cache_dir,
+            &fp,
+            &resolved,
+            &self.config.nixpkgs_flake,
+            &host_env,
+        ) {
+            state.lkg = Some(cached.clone());
+            state.last_failed_fingerprint = None;
+            state.last_failed_error = None;
+            return Ok(cached);
+        }
+
+        match self
+            .run_materialize(&resolved, &fp, &cache_dir, &host_env)
+            .await
+        {
+            Ok(mat) => {
+                state.materialize_count += 1;
+                state.lkg = Some(mat.clone());
+                state.last_failed_fingerprint = None;
+                state.last_failed_error = None;
+                Ok(mat)
+            }
+            Err(ExecError::EnvBuildFailed { error, .. }) => {
+                if state.lkg.is_none() && state.bootstrap_lkg.is_none() {
+                    state.bootstrap_lkg = self
+                        .try_materialize_bootstrap(&resolved, &cache_dir, &host_env)
+                        .await;
+                }
+                let lkg_available = state.lkg.is_some() || state.bootstrap_lkg.is_some();
+                state.last_failed_fingerprint = Some(fp);
+                state.last_failed_error = Some(error.clone());
+                Err(ExecError::EnvBuildFailed {
+                    error,
+                    lkg_available,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn run_in_materialized_shell(
+        &self,
+        mat: &MaterializedShell,
+        exec_cwd: &Path,
+        command: &str,
+        timeout: Option<u64>,
+        env_warning: Option<String>,
+        on_chunk: Option<OutputChunkCallback>,
+    ) -> Result<ExecOutput, ExecError> {
+        let host_env: BTreeMap<String, String> = std::env::vars().collect();
+        let exec_env = self.build_host_env(&host_env, self.config.pure);
+        let hook_log = tempfile::NamedTempFile::new()?;
+        let pure_flag = if self.config.pure { "1" } else { "0" };
+
+        let argv = vec![
+            mat.bash_bin.to_string_lossy().into_owned(),
+            "-c".to_string(),
+            WRAPPER_SCRIPT.to_string(),
+            "--".to_string(),
+            mat.dev_env_script.to_string_lossy().into_owned(),
+            command.to_string(),
+            hook_log.path().to_string_lossy().into_owned(),
+            self.config.shell_binary.clone(),
+            pure_flag.to_string(),
+        ];
+
+        let mut out = run_process_group(
+            &argv,
+            command,
+            exec_cwd,
+            &exec_env,
+            timeout.unwrap_or(self.config.timeout),
+            self.config.max_output_bytes,
+            on_chunk,
+        )
+        .await?;
+
+        out.hook_output = read_file_capped(hook_log.path(), self.config.max_output_bytes);
+        out.env_warning = env_warning;
+        Ok(out)
+    }
+
+    fn compute_env_info(&self) -> EnvInfo {
         let resolved = self
             .ensure_and_resolve(None)
             .unwrap_or_else(|_| self.resolve_shell(None));
         let (system, release, machine) = platform_info();
+        EnvInfo {
+            cwd: resolved.exec_cwd.display().to_string(),
+            project_root: resolved.project_root.display().to_string(),
+            is_git_project: resolved.is_git_project,
+            agent_flake_nix: resolved.agent_flake_nix.display().to_string(),
+            project_flake_uri: resolved
+                .project_flake_uri
+                .unwrap_or_else(|| "none".to_string()),
+            devshell_attr: resolved
+                .devshell_attr
+                .unwrap_or_else(|| "default".to_string()),
+            nix_pure: self.config.pure,
+            env_type: "nix".to_string(),
+            system,
+            release,
+            machine,
+        }
+    }
+}
 
-        let mut vars = Map::new();
-        vars.insert(
-            "cwd".into(),
-            Value::String(resolved.exec_cwd.display().to_string()),
-        );
-        vars.insert(
-            "project_root".into(),
-            Value::String(resolved.project_root.display().to_string()),
-        );
-        vars.insert(
-            "is_git_project".into(),
-            Value::Bool(resolved.is_git_project),
-        );
-        vars.insert(
-            "agent_flake_nix".into(),
-            Value::String(resolved.agent_flake_nix.display().to_string()),
-        );
-        vars.insert(
-            "project_flake_uri".into(),
-            Value::String(
-                resolved
-                    .project_flake_uri
-                    .unwrap_or_else(|| "none".to_string()),
-            ),
-        );
-        vars.insert(
-            "devshell_attr".into(),
-            Value::String(
-                resolved
-                    .devshell_attr
-                    .unwrap_or_else(|| "default".to_string()),
-            ),
-        );
-        vars.insert("nix_pure".into(), Value::Bool(self.config.pure));
-        vars.insert("env_type".into(), Value::String("nix".into()));
-        vars.insert("system".into(), Value::String(system));
-        vars.insert("release".into(), Value::String(release));
-        vars.insert("machine".into(), Value::String(machine));
-        vars
+#[async_trait]
+impl Environment for NixEnvironment {
+    async fn execute_streaming(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Option<u64>,
+        on_chunk: Option<OutputChunkCallback>,
+    ) -> Result<ExecOutput, ExecError> {
+        let resolved = self.ensure_and_resolve(cwd)?;
+        let fp = self.compute_fingerprint(&resolved);
+
+        let fallback = {
+            let state = self.cache.lock().await;
+            if state.last_failed_fingerprint.as_deref() == Some(fp.as_str()) {
+                let last_err = state
+                    .last_failed_error
+                    .clone()
+                    .unwrap_or_else(|| "unknown nix evaluation error".to_string());
+                let shell = state.lkg.clone().or_else(|| state.bootstrap_lkg.clone());
+                Some((shell, last_err))
+            } else {
+                None
+            }
+        };
+
+        if let Some((maybe_shell, last_err)) = fallback {
+            if let Some(shell) = maybe_shell {
+                let warning = format!(
+                    "Dedicated flake.nix ({}) failed to evaluate; running in last-known-good fallback shell until fixed. Last error:\n{}",
+                    resolved.agent_flake_nix.display(),
+                    last_err
+                );
+                return self
+                    .run_in_materialized_shell(
+                        &shell,
+                        &resolved.exec_cwd,
+                        command,
+                        timeout,
+                        Some(warning),
+                        on_chunk,
+                    )
+                    .await;
+            }
+            return Err(ExecError::EnvBuildFailed {
+                error: last_err,
+                lkg_available: false,
+            });
+        }
+
+        let mat = self.materialize(cwd).await?;
+        self.run_in_materialized_shell(&mat, &resolved.exec_cwd, command, timeout, None, on_chunk)
+            .await
+    }
+
+    fn env_info(&self) -> EnvInfo {
+        self.cached_info
+            .get_or_init(|| self.compute_env_info())
+            .clone()
     }
 }
