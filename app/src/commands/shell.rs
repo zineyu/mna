@@ -7,7 +7,6 @@ use crate::env::{ensure_project_flake_file, Environment, NixEnvironment, NixEnvi
 pub fn init(args: ShellInitArgs) -> Result<i32> {
     let env = NixEnvironment::new(NixEnvironmentConfig {
         cwd: args.cwd.unwrap_or_default(),
-        agent_dir: args.agent_dir,
         agent_flake_file: args.agent_flake,
         ..Default::default()
     });

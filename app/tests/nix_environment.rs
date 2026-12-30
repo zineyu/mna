@@ -3,11 +3,11 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use mini_nix_agent::agent::check_submission;
 use mini_nix_agent::env::{
-    build_flake_shell_expr, ensure_project_flake_file, merge_dev_envs, percent_encode_uri_path,
-    project_flake_path, render_dev_env_script, run_process_group, DevEnvJson, DevEnvVar,
-    Environment, ExecError, NixEnvironment, NixEnvironmentConfig, DEFAULT_FLAKE_NIX,
+    build_flake_shell_expr, collect_flake_files, ensure_project_flake_file, merge_dev_envs,
+    percent_encode_uri_path, project_flake_path, render_dev_env_script, run_process_group,
+    DevEnvJson, DevEnvVar, Environment, ExecError, ExecOptions, NixEnvironment,
+    NixEnvironmentConfig, ProcessOptions, AGENT_FLAKE_DIR_NAME, DEFAULT_FLAKE_NIX, WRAPPER_SCRIPT,
 };
 use tempfile::TempDir;
 
@@ -72,24 +72,27 @@ fn per_project_flake_path_shared_across_subdirs_and_unique_per_repo() {
     assert!(r_root.is_git_project);
     assert_eq!(r_root.project_root, r_sub.project_root);
     assert_eq!(r_root.agent_flake_nix, r_sub.agent_flake_nix);
-    assert!(r_root.agent_flake_nix.ends_with("flake.nix"));
-    assert!(r_root.agent_flake_nix.starts_with(agent_tmp.path()));
-    assert!(!r_root.agent_flake_nix.starts_with(&repo_a));
+    assert!(r_root
+        .agent_flake_nix
+        .ends_with(format!("{AGENT_FLAKE_DIR_NAME}/flake.nix")));
+    assert!(r_root.agent_flake_nix.starts_with(&r_root.project_root));
     assert_ne!(r_root.agent_flake_nix, r_b.agent_flake_nix);
 }
 
 #[test]
 fn ensure_project_flake_file_creates_preserves_and_resets() {
-    let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
-    let flake_path = project_flake_path(agent_tmp.path(), repo_tmp.path());
+    let flake_path = project_flake_path(repo_tmp.path());
 
     assert!(ensure_project_flake_file(&flake_path, repo_tmp.path(), false).unwrap());
     let initial = std::fs::read_to_string(&flake_path).unwrap();
     assert!(initial.contains(DEFAULT_FLAKE_NIX));
     assert!(initial.contains(&repo_tmp.path().display().to_string()));
+    assert_eq!(
+        std::fs::read_to_string(flake_path.parent().unwrap().join(".gitignore")).unwrap(),
+        "*\n"
+    );
 
-    // User/agent edits are preserved when reset=false.
     std::fs::write(&flake_path, "# custom edit\n").unwrap();
     assert!(!ensure_project_flake_file(&flake_path, repo_tmp.path(), false).unwrap());
     assert_eq!(
@@ -382,9 +385,20 @@ async fn process_group_timeout_kills_descendants() {
     let argv = vec!["bash".to_string(), "-c".to_string(), script.clone()];
     let env: BTreeMap<String, String> = std::env::vars().collect();
 
-    let err = run_process_group(&argv, &script, tmp.path(), &env, 1, 64 * 1024, None)
-        .await
-        .unwrap_err();
+    let err = run_process_group(
+        &argv,
+        &script,
+        ProcessOptions {
+            cwd: tmp.path(),
+            env: &env,
+            timeout_secs: 1,
+            max_output_bytes: 64 * 1024,
+            on_chunk: None,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap_err();
     match err {
         ExecError::Timeout {
             timeout_secs,
@@ -412,9 +426,20 @@ async fn process_group_stdin_is_null() {
     let tmp = TempDir::new().unwrap();
     let argv = vec!["bash".to_string(), "-c".to_string(), "cat".to_string()];
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let out = run_process_group(&argv, "cat", tmp.path(), &env, 2, 64 * 1024, None)
-        .await
-        .unwrap();
+    let out = run_process_group(
+        &argv,
+        "cat",
+        ProcessOptions {
+            cwd: tmp.path(),
+            env: &env,
+            timeout_secs: 2,
+            max_output_bytes: 64 * 1024,
+            on_chunk: None,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(out.returncode, 0);
     assert!(out.stdout.is_empty());
 }
@@ -425,9 +450,20 @@ async fn process_group_bounded_output_truncates_huge_stream() {
     let cmd = "printf 'HEAD-%04096d-TAIL' 0";
     let argv = vec!["bash".to_string(), "-c".to_string(), cmd.to_string()];
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let out = run_process_group(&argv, cmd, tmp.path(), &env, 5, 512, None)
-        .await
-        .unwrap();
+    let out = run_process_group(
+        &argv,
+        cmd,
+        ProcessOptions {
+            cwd: tmp.path(),
+            env: &env,
+            timeout_secs: 5,
+            max_output_bytes: 512,
+            on_chunk: None,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(out.returncode, 0);
     assert!(out.truncated_stdout_bytes > 0);
     assert!(out.stdout.contains("HEAD-"));
@@ -442,14 +478,173 @@ async fn process_group_separates_stdout_and_stderr() {
     let cmd = "echo out_line && echo err_line >&2";
     let argv = vec!["bash".to_string(), "-c".to_string(), cmd.to_string()];
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let out = run_process_group(&argv, cmd, tmp.path(), &env, 5, 64 * 1024, None)
-        .await
-        .unwrap();
+    let out = run_process_group(
+        &argv,
+        cmd,
+        ProcessOptions {
+            cwd: tmp.path(),
+            env: &env,
+            timeout_secs: 5,
+            max_output_bytes: 64 * 1024,
+            on_chunk: None,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(out.returncode, 0);
     assert_eq!(out.stdout.trim(), "out_line");
     assert_eq!(out.stderr.trim(), "err_line");
     assert!(out.combined_output().contains("out_line"));
     assert!(out.combined_output().contains("err_line"));
+}
+
+#[tokio::test]
+async fn process_group_cancellation_kills_descendants() {
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("cancel.pid");
+    let script = format!(
+        "sleep 30 & child=$!; echo $child > '{}'; echo ready; wait $child",
+        pid_file.display()
+    );
+    let argv = vec!["bash".to_string(), "-c".to_string(), script.clone()];
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        let dir = tmp;
+        let res = run_process_group(
+            &argv,
+            &script,
+            ProcessOptions {
+                cwd: dir.path(),
+                env: &env,
+                timeout_secs: 30,
+                max_output_bytes: 64 * 1024,
+                on_chunk: None,
+                cancel: Some(rx),
+            },
+        )
+        .await;
+        (res, dir)
+    });
+
+    for _ in 0..50 {
+        if pid_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tx.send(true).unwrap();
+
+    let (res, _dir) = handle.await.unwrap();
+    let err = res.unwrap_err();
+    assert!(matches!(err, ExecError::Cancelled { .. }), "got {err:?}");
+    let child_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+    assert!(!alive, "child process {child_pid} should have been killed");
+}
+
+#[tokio::test]
+async fn wrapper_script_preserves_bash_state_and_pure_in_shell_hook() {
+    let tmp = TempDir::new().unwrap();
+    let mut dev_env = DevEnvJson::default();
+    dev_env.variables.insert(
+        "LOCAL_VAR".into(),
+        DevEnvVar::Var {
+            value: "kept".into(),
+        },
+    );
+    dev_env.variables.insert(
+        "ARR".into(),
+        DevEnvVar::Array {
+            value: vec!["one".into(), "two".into()],
+        },
+    );
+    dev_env.variables.insert(
+        "shellHook".into(),
+        DevEnvVar::Exported {
+            value: "HOOK_SEEN_IN_NIX_SHELL=\"${IN_NIX_SHELL:-unset}\"".into(),
+        },
+    );
+    dev_env
+        .bash_functions
+        .insert("greet".into(), "echo \"hello:$1\"".into());
+
+    let dev_env_path = tmp.path().join("dev-env.sh");
+    let hook_log = tmp.path().join("hook.log");
+    std::fs::write(&dev_env_path, render_dev_env_script(&dev_env)).unwrap();
+
+    let cmd = r#"printf "%s|%s|%s|%s|%s\n" "$LOCAL_VAR" "${ARR[1]}" "$(greet world)" "$HOOK_SEEN_IN_NIX_SHELL" "$#""#;
+    let argv = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        WRAPPER_SCRIPT.to_string(),
+        "--".to_string(),
+        dev_env_path.display().to_string(),
+        cmd.to_string(),
+        hook_log.display().to_string(),
+        "bash".to_string(),
+        "1".to_string(),
+    ];
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let out = run_process_group(
+        &argv,
+        cmd,
+        ProcessOptions {
+            cwd: tmp.path(),
+            env: &env,
+            timeout_secs: 5,
+            max_output_bytes: 64 * 1024,
+            on_chunk: None,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.returncode, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "kept|two|hello:world|pure|0");
+}
+
+#[test]
+fn collect_flake_files_recurses_and_skips_agent_dir_and_explicit_flake_updates_fp() {
+    let agent_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let other_tmp = TempDir::new().unwrap();
+
+    std::fs::create_dir_all(repo_tmp.path().join("nix")).unwrap();
+    std::fs::create_dir_all(repo_tmp.path().join(AGENT_FLAKE_DIR_NAME)).unwrap();
+    std::fs::write(repo_tmp.path().join("flake.nix"), "{}").unwrap();
+    std::fs::write(repo_tmp.path().join("nix/shell.nix"), "{ a = 1; }").unwrap();
+    std::fs::write(
+        repo_tmp.path().join(AGENT_FLAKE_DIR_NAME).join("flake.nix"),
+        "{ agent = 1; }",
+    )
+    .unwrap();
+
+    let collected = collect_flake_files(repo_tmp.path(), &[AGENT_FLAKE_DIR_NAME]);
+    assert!(collected.iter().any(|p| p.ends_with("nix/shell.nix")));
+    assert!(!collected
+        .iter()
+        .any(|p| p.to_string_lossy().contains(AGENT_FLAKE_DIR_NAME)));
+
+    std::fs::write(other_tmp.path().join("flake.nix"), "{ other = 1; }").unwrap();
+    let env = NixEnvironment::new(NixEnvironmentConfig {
+        cwd: repo_tmp.path().display().to_string(),
+        agent_dir: Some(agent_tmp.path().to_path_buf()),
+        flake: Some(other_tmp.path().display().to_string()),
+        ..Default::default()
+    });
+    let resolved = env.resolve_shell(None);
+    let fp1 = env.compute_project_fingerprint(&resolved);
+    std::fs::write(other_tmp.path().join("flake.nix"), "{ other = 2; }").unwrap();
+    let fp2 = env.compute_project_fingerprint(&resolved);
+    assert_ne!(fp1, fp2);
 }
 
 #[tokio::test]
@@ -631,16 +826,9 @@ async fn live_materialized_env_caches_across_commands_and_isolates_hook_output()
     assert!(first.hook_output.contains("NOISY_HOOK_BANNER"));
     assert_eq!(env.materialize_count().await, 1);
 
-    let second = env
-        .execute(
-            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo done",
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    let second = env.execute("echo done", None, None).await.unwrap();
     assert_eq!(env.materialize_count().await, 1);
-    assert_eq!(check_submission(&second).as_deref(), Some("done\n"));
+    assert_eq!(second.stdout.trim(), "done");
 }
 
 #[tokio::test]
@@ -741,9 +929,14 @@ async fn live_broken_agent_flake_falls_back_to_lkg_and_recovers() {
         other => panic!("expected EnvBuildFailed, got {other:?}"),
     }
 
-    // Retry while flake is still broken -> executes in LKG fallback shell with warning.
     let fallback_out = env
-        .execute("echo repaired_in_lkg", None, None)
+        .execute_streaming(
+            "echo repaired_in_lkg",
+            ExecOptions {
+                allow_lkg_fallback: true,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(fallback_out.returncode, 0);

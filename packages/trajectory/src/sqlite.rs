@@ -36,6 +36,7 @@ impl SqliteTrajectoryStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+            PRAGMA user_version = 1;
 
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -58,6 +59,8 @@ impl SqliteTrajectoryStore {
                 tool_calls_json TEXT,
                 tool_call_id TEXT,
                 tool_name TEXT,
+                reasoning_content TEXT,
+                thought_signatures_json TEXT,
                 extra_json TEXT,
                 PRIMARY KEY (session_id, seq),
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
@@ -109,39 +112,53 @@ impl SqliteTrajectoryStore {
                     .context("failed to serialize tool_calls")?,
             )
         };
+        let thought_signatures_json = if message.thought_signatures.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&message.thought_signatures)
+                    .context("failed to serialize thought_signatures")?,
+            )
+        };
         let extra_json = if message.extra.is_empty() {
             None
         } else {
             Some(serde_json::to_string(&message.extra).context("failed to serialize extra")?)
         };
 
-        self.conn
-            .execute(
-                r#"
-                INSERT OR REPLACE INTO messages (
-                    session_id, seq, role, content, timestamp,
-                    tool_calls_json, tool_call_id, tool_name, extra_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                "#,
-                params![
-                    session_id,
-                    seq as i64,
-                    message.role.as_str(),
-                    message.content,
-                    message.timestamp,
-                    tool_calls_json,
-                    message.tool_call_id,
-                    message.tool_name,
-                    extra_json
-                ],
-            )
-            .with_context(|| format!("failed to append message {seq} to '{session_id}'"))?;
-        self.conn
-            .execute(
-                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
-                params![session_id, now],
-            )
-            .with_context(|| format!("failed to update timestamp for '{session_id}'"))?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("failed to start sqlite transaction")?;
+        tx.execute(
+            r#"
+            INSERT OR REPLACE INTO messages (
+                session_id, seq, role, content, timestamp,
+                tool_calls_json, tool_call_id, tool_name,
+                reasoning_content, thought_signatures_json, extra_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+            params![
+                session_id,
+                seq as i64,
+                message.role.as_str(),
+                message.content,
+                message.timestamp,
+                tool_calls_json,
+                message.tool_call_id,
+                message.tool_name,
+                message.reasoning_content,
+                thought_signatures_json,
+                extra_json
+            ],
+        )
+        .with_context(|| format!("failed to append message {seq} to '{session_id}'"))?;
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            params![session_id, now],
+        )
+        .with_context(|| format!("failed to update timestamp for '{session_id}'"))?;
+        tx.commit().context("failed to commit sqlite transaction")?;
         Ok(())
     }
 
@@ -212,7 +229,8 @@ impl SqliteTrajectoryStore {
             .conn
             .prepare(
                 r#"
-                SELECT role, content, timestamp, tool_calls_json, tool_call_id, tool_name, extra_json
+                SELECT role, content, timestamp, tool_calls_json, tool_call_id, tool_name,
+                       reasoning_content, thought_signatures_json, extra_json
                 FROM messages
                 WHERE session_id = ?1
                 ORDER BY seq ASC
@@ -230,6 +248,8 @@ impl SqliteTrajectoryStore {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })
             .context("failed to query session messages")?
@@ -246,10 +266,16 @@ impl SqliteTrajectoryStore {
                     tool_calls_json,
                     tool_call_id,
                     tool_name,
+                    reasoning_content,
+                    thought_signatures_json,
                     extra_json,
                 )| {
                     let role: Role = role.parse()?;
                     let tool_calls: Vec<ToolCall> = tool_calls_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    let thought_signatures: Vec<String> = thought_signatures_json
                         .as_deref()
                         .and_then(|s| serde_json::from_str(s).ok())
                         .unwrap_or_default();
@@ -264,6 +290,8 @@ impl SqliteTrajectoryStore {
                         tool_calls,
                         tool_call_id,
                         tool_name,
+                        reasoning_content,
+                        thought_signatures,
                         extra,
                     })
                 },

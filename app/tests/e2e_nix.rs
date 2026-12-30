@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
-use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig};
+use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig, AGENT_FLAKE_DIR_NAME};
 use mini_nix_agent::model::{DeterministicModel, DeterministicStep};
 use serde_json::json;
 use tempfile::TempDir;
@@ -55,9 +55,10 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
         ..Default::default()
     });
     let resolved = nix_env.ensure_and_resolve(None).unwrap();
-    assert!(resolved.agent_flake_nix.starts_with(agent_tmp.path()));
-    assert!(!resolved.agent_flake_nix.starts_with(&repo));
-    assert!(resolved.agent_flake_nix.ends_with("flake.nix"));
+    assert!(resolved.agent_flake_nix.starts_with(&repo));
+    assert!(resolved
+        .agent_flake_nix
+        .ends_with(format!("{AGENT_FLAKE_DIR_NAME}/flake.nix")));
     let flake_path_str = resolved.agent_flake_nix.display().to_string();
 
     let model = Box::new(DeterministicModel::from_steps(
@@ -79,7 +80,12 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
             DeterministicStep::tool_call(
                 "c3",
                 "bash",
-                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"" }),
+                json!({ "command": "echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"" }),
+            ),
+            DeterministicStep::tool_call(
+                "c4",
+                "submit",
+                json!({ "summary": "updated and verified" }),
             ),
         ],
         0.0,
@@ -105,11 +111,10 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     assert!(agent.messages[3]
         .content
         .contains("BEFORE FLAKE=from_project_flake PAGER=cat"));
-    assert!(res
-        .result
+    assert!(agent.messages[7]
+        .content
         .contains("AFTER FLAKE=from_project_flake EDITED=updated_on_the_fly"));
 
-    // Verify the target git repo was never polluted with the dedicated flake.nix.
     let status = Command::new("git")
         .arg("-C")
         .arg(&repo)

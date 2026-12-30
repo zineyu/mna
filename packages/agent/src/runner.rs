@@ -5,14 +5,13 @@ use anyhow::{Context, Result};
 use minijinja::{Environment as JinjaEnv, UndefinedBehavior};
 use serde_json::{json, Map, Value};
 
-use mini_nix_agent_env::{Environment, ExecError, ExecOutput, OutputChunkCallback};
+use mini_nix_agent_env::{Environment, ExecError, ExecOptions, ExecOutput, OutputChunkCallback};
 use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, Role, ToolCall};
 
 use crate::config::{AgentConfig, AgentRunResult, ExitStatus, StepError};
-use crate::context::{build_model_context, FOLD_MIN_CHARS, FOLD_PREVIEW_CHARS};
 use crate::hooks::{AgentEvent, EventSink, NoopEventSink};
 use crate::prompts;
-use crate::protocol::{builtin_tools, check_submission, now_timestamp, truncate_output};
+use crate::protocol::{builtin_tools, now_timestamp, truncate_output};
 
 pub struct Agent {
     pub model: Box<dyn Model>,
@@ -22,6 +21,8 @@ pub struct Agent {
     pub sink: Arc<dyn EventSink>,
     task: String,
     start_time: Option<Instant>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    allow_lkg_fallback: bool,
 }
 
 impl Agent {
@@ -43,7 +44,18 @@ impl Agent {
             sink,
             task: String::new(),
             start_time: None,
+            cancel: None,
+            allow_lkg_fallback: false,
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
     pub fn render_template(&self, template: &str, extra: Map<String, Value>) -> Result<String> {
@@ -86,6 +98,8 @@ impl Agent {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            reasoning_content: None,
+            thought_signatures: Vec::new(),
             extra,
         });
     }
@@ -94,6 +108,8 @@ impl Agent {
         &mut self,
         content: String,
         tool_calls: Vec<ToolCall>,
+        reasoning_content: Option<String>,
+        thought_signatures: Vec<String>,
         extra: Map<String, Value>,
     ) {
         self.push_message(Message {
@@ -103,6 +119,8 @@ impl Agent {
             tool_calls,
             tool_call_id: None,
             tool_name: None,
+            reasoning_content,
+            thought_signatures,
             extra,
         });
     }
@@ -115,6 +133,8 @@ impl Agent {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
             tool_name: Some(tool_name.to_string()),
+            reasoning_content: None,
+            thought_signatures: Vec::new(),
             extra: Map::new(),
         });
     }
@@ -123,6 +143,7 @@ impl Agent {
         self.task = task.to_string();
         self.messages.clear();
         self.start_time = Some(Instant::now());
+        self.allow_lkg_fallback = false;
 
         let system_msg = self.render_template(prompts::DEFAULT_SYSTEM_TEMPLATE, Map::new())?;
         self.add_message(Role::System, system_msg, Map::new());
@@ -173,18 +194,27 @@ impl Agent {
         Some(remaining.ceil().max(1.0) as u64)
     }
 
-    pub async fn execute_command(&self, action: &str) -> Result<ExecOutput, StepError> {
+    pub async fn execute_command(&mut self, action: &str) -> Result<ExecOutput, StepError> {
         let sink = Arc::clone(&self.sink);
         let chunk_cb: OutputChunkCallback = Arc::new(move |stream, chunk| {
             sink.on_event(AgentEvent::OutputChunk { stream, chunk });
         });
 
-        let output = match self
-            .env
-            .execute_streaming(action, None, self.effective_timeout(), Some(chunk_cb))
-            .await
-        {
-            Ok(out) => out,
+        let opts = ExecOptions {
+            cwd: None,
+            timeout: self.effective_timeout(),
+            allow_lkg_fallback: self.allow_lkg_fallback,
+            on_chunk: Some(chunk_cb),
+            cancel: self.cancel.clone(),
+        };
+
+        let output = match self.env.execute_streaming(action, opts).await {
+            Ok(out) => {
+                if out.env_warning.is_none() {
+                    self.allow_lkg_fallback = false;
+                }
+                out
+            }
             Err(ExecError::Timeout {
                 command,
                 timeout_secs,
@@ -205,12 +235,23 @@ impl Agent {
                     .map_err(StepError::Fatal)?;
                 return Err(StepError::NonTerminating(msg));
             }
+            Err(ExecError::Cancelled { .. }) => {
+                return Err(StepError::Terminating(
+                    ExitStatus::UserExited,
+                    "Interrupted by signal.".to_string(),
+                ));
+            }
             Err(ExecError::EnvBuildFailed {
+                source,
+                flake_path,
                 error,
                 lkg_available: true,
             }) => {
+                self.allow_lkg_fallback = true;
                 self.sink.on_event(AgentEvent::EnvBuildFailed(&error));
                 let mut extra = Map::new();
+                extra.insert("flake_source".into(), Value::String(source.as_str().into()));
+                extra.insert("flake_path".into(), Value::String(flake_path));
                 extra.insert("error".into(), Value::String(error));
                 let msg = self
                     .render_template(prompts::DEFAULT_ENV_ERROR_TEMPLATE, extra)
@@ -244,32 +285,51 @@ impl Agent {
         self.render_template(prompts::DEFAULT_ACTION_OBSERVATION_TEMPLATE, extra)
     }
 
-    pub fn record_observation(&mut self, output: &ExecOutput) -> Result<()> {
-        let obs = self.format_observation(output)?;
-        self.add_message(Role::User, obs, Map::new());
-        Ok(())
-    }
-
     pub async fn query_model(&mut self) -> Result<ModelResponse, StepError> {
+        if self.is_cancelled() {
+            return Err(StepError::Terminating(
+                ExitStatus::UserExited,
+                "Interrupted by signal.".to_string(),
+            ));
+        }
         if let Err((status, msg)) = self.check_limits() {
             return Err(StepError::Terminating(status, msg));
         }
-        let context = build_model_context(
-            &self.messages,
-            self.config.keep_recent_observations,
-            FOLD_MIN_CHARS,
-            FOLD_PREVIEW_CHARS,
-        );
-        let resp = self
-            .model
-            .query(&context, &builtin_tools())
-            .await
-            .map_err(StepError::Fatal)?;
+        let tools = builtin_tools();
+        let mut cancel_rx = self.cancel.clone();
+        let resp = tokio::select! {
+            res = self.model.query(&self.messages, &tools) => {
+                res.map_err(StepError::Fatal)?
+            }
+            _ = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => {
+                        if *rx.borrow() {
+                            return;
+                        }
+                        while rx.changed().await.is_ok() {
+                            if *rx.borrow() {
+                                return;
+                            }
+                        }
+                        std::future::pending::<()>().await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(StepError::Terminating(
+                    ExitStatus::UserExited,
+                    "Interrupted by signal.".to_string(),
+                ));
+            }
+        };
         let stats = self.model.stats();
         self.sink.on_event(AgentEvent::ModelStatsUpdated(&stats));
         self.add_assistant_message(
             resp.content.clone(),
             resp.tool_calls.clone(),
+            resp.reasoning_content.clone(),
+            resp.thought_signatures.clone(),
             resp.extra.clone(),
         );
         Ok(resp)
@@ -279,75 +339,70 @@ impl Agent {
         &mut self,
         calls: &[ToolCall],
     ) -> Result<Option<AgentRunResult>, StepError> {
-        if calls.len() > 1 {
-            for tc in calls {
+        let mut submitted: Option<String> = None;
+        for tc in calls {
+            if submitted.is_some() {
                 self.add_tool_message(
                     &tc.id,
                     &tc.name,
-                    "Please invoke exactly one tool call per turn.".to_string(),
+                    "Skipped: task was already submitted in this turn.".to_string(),
                 );
+                continue;
             }
-            return Ok(None);
-        }
+            match tc.name.as_str() {
+                "bash" => {
+                    let command = match tc.arguments.get("command").and_then(Value::as_str) {
+                        Some(cmd) if !cmd.trim().is_empty() => cmd.to_string(),
+                        _ => {
+                            self.add_tool_message(
+                                &tc.id,
+                                &tc.name,
+                                "Invalid arguments for `bash`: missing non-empty string field `command`.".to_string(),
+                            );
+                            continue;
+                        }
+                    };
 
-        let tc = &calls[0];
-        match tc.name.as_str() {
-            "bash" => {
-                let command = match tc.arguments.get("command").and_then(Value::as_str) {
-                    Some(cmd) if !cmd.trim().is_empty() => cmd.to_string(),
-                    _ => {
-                        self.add_tool_message(
-                            &tc.id,
-                            &tc.name,
-                            "Invalid arguments for `bash`: missing non-empty string field `command`.".to_string(),
-                        );
-                        return Ok(None);
-                    }
-                };
+                    self.sink.on_event(AgentEvent::CommandStart(&command));
+                    let output = match self.execute_command(&command).await {
+                        Ok(out) => out,
+                        Err(StepError::NonTerminating(msg)) => {
+                            self.add_tool_message(&tc.id, &tc.name, msg);
+                            continue;
+                        }
+                        Err(other) => return Err(other),
+                    };
 
-                self.sink.on_event(AgentEvent::CommandStart(&command));
-                let output = match self.execute_command(&command).await {
-                    Ok(out) => out,
-                    Err(StepError::NonTerminating(msg)) => {
-                        self.add_tool_message(&tc.id, &tc.name, msg);
-                        return Ok(None);
-                    }
-                    Err(other) => return Err(other),
-                };
-
-                let obs = self.format_observation(&output).map_err(StepError::Fatal)?;
-                self.add_tool_message(&tc.id, &tc.name, obs);
-
-                if let Some(summary) = check_submission(&output) {
-                    return Ok(Some(AgentRunResult {
-                        exit_status: ExitStatus::Submitted,
-                        result: summary,
-                    }));
+                    let obs = self.format_observation(&output).map_err(StepError::Fatal)?;
+                    self.add_tool_message(&tc.id, &tc.name, obs);
                 }
-                Ok(None)
-            }
-            "submit" => {
-                let summary = tc
-                    .arguments
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.add_tool_message(&tc.id, &tc.name, "Task submission accepted.".to_string());
-                Ok(Some(AgentRunResult {
-                    exit_status: ExitStatus::Submitted,
-                    result: summary,
-                }))
-            }
-            other => {
-                self.add_tool_message(
-                    &tc.id,
-                    other,
-                    format!("Unknown tool `{other}`. Available tools: `bash`, `submit`."),
-                );
-                Ok(None)
+                "submit" => {
+                    let summary = tc
+                        .arguments
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.add_tool_message(
+                        &tc.id,
+                        &tc.name,
+                        "Task submission accepted.".to_string(),
+                    );
+                    submitted = Some(summary);
+                }
+                other => {
+                    self.add_tool_message(
+                        &tc.id,
+                        other,
+                        format!("Unknown tool `{other}`. Available tools: `bash`, `submit`."),
+                    );
+                }
             }
         }
+        Ok(submitted.map(|result| AgentRunResult {
+            exit_status: ExitStatus::Submitted,
+            result,
+        }))
     }
 
     async fn run_loop(&mut self) -> Result<AgentRunResult> {
@@ -380,7 +435,6 @@ impl Agent {
                     self.add_message(Role::User, msg, Map::new());
                 }
                 Err(StepError::Terminating(exit_status, msg)) => {
-                    self.add_message(Role::User, msg.clone(), Map::new());
                     self.sink.on_event(AgentEvent::Finished {
                         exit_status,
                         result: &msg,
@@ -401,10 +455,11 @@ impl Agent {
     }
 
     /// Resume a previously saved session from SQLite or a `.traj.json` file.
-    /// Repairs a dangling assistant turn (pending tool calls) before continuing the control loop.
+    /// Repairs a dangling assistant turn (pending tool calls) and appends any follow-up message.
     pub async fn resume(
         &mut self,
         task: &str,
+        follow_up: Option<&str>,
         messages: Vec<Message>,
         stats: &ModelStats,
     ) -> Result<AgentRunResult> {
@@ -412,6 +467,7 @@ impl Agent {
         self.messages = messages;
         self.model.restore_stats(stats);
         self.start_time = Some(Instant::now());
+        self.allow_lkg_fallback = false;
 
         if let Some(last) = self.messages.last().cloned() {
             if last.role == Role::Assistant {
@@ -423,7 +479,7 @@ impl Agent {
                             "Previous session was interrupted before this tool call finished. Please check current state and retry if needed.".to_string(),
                         );
                     }
-                } else {
+                } else if follow_up.is_none() {
                     self.add_message(
                         Role::User,
                         "Previous session was interrupted before your action executed. Please continue the task.".to_string(),
@@ -431,6 +487,10 @@ impl Agent {
                     );
                 }
             }
+        }
+
+        if let Some(msg) = follow_up {
+            self.add_message(Role::User, msg.to_string(), Map::new());
         }
 
         self.run_loop().await

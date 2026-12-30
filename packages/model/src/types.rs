@@ -58,6 +58,8 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signatures: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +73,10 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thought_signatures: Vec<String>,
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
 }
@@ -84,6 +90,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            reasoning_content: None,
+            thought_signatures: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -93,6 +101,8 @@ impl Message {
 pub struct ModelResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub reasoning_content: Option<String>,
+    pub thought_signatures: Vec<String>,
     pub extra: Map<String, Value>,
 }
 
@@ -121,13 +131,20 @@ pub trait Model: Send {
 
 pub fn compute_cost(
     prompt_tokens: u64,
+    cached_tokens: u64,
     completion_tokens: u64,
     input_rate: f64,
+    cached_input_rate: f64,
     output_rate: f64,
 ) -> f64 {
-    (prompt_tokens as f64 * input_rate + completion_tokens as f64 * output_rate) / 1_000_000.0
+    let billed_cached = cached_tokens.min(prompt_tokens);
+    let uncached = prompt_tokens.saturating_sub(billed_cached);
+    (uncached as f64 * input_rate
+        + billed_cached as f64 * cached_input_rate
+        + completion_tokens as f64 * output_rate)
+        / 1_000_000.0
 }
 
 pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }

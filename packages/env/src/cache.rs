@@ -1,8 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use crate::dev_env::{validate_dev_env_json_store_paths, DevEnvJson};
-use crate::flake::{fingerprint_128_hex, ResolvedNixShell};
-use crate::process::BoundedByteBuffer;
+use crate::flake::{fingerprint_128_hex, ResolvedNixShell, AGENT_FLAKE_DIR_NAME};
+use crate::process::{BoundedByteBuffer, FlakeSource};
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".jj",
+    AGENT_FLAKE_DIR_NAME,
+    ".devenv",
+    ".direnv",
+    "target",
+    "node_modules",
+    "result",
+];
 
 #[derive(Debug, Clone)]
 pub struct MaterializedShell {
@@ -20,6 +31,8 @@ pub(crate) struct EnvCacheState {
     pub(crate) lkg: Option<MaterializedShell>,
     pub(crate) bootstrap_lkg: Option<MaterializedShell>,
     pub(crate) last_failed_fingerprint: Option<String>,
+    pub(crate) last_failed_source: Option<FlakeSource>,
+    pub(crate) last_failed_path: Option<String>,
     pub(crate) last_failed_error: Option<String>,
     pub(crate) materialize_count: usize,
     pub(crate) project_materialize_count: usize,
@@ -59,13 +72,67 @@ pub(crate) fn load_cached_json(path: &Path) -> Option<DevEnvJson> {
     Some(parsed)
 }
 
+pub(crate) fn load_cached_project_json(path: &Path) -> Option<Option<DevEnvJson>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: Option<DevEnvJson> = serde_json::from_str(&raw).ok()?;
+    if let Some(ref env) = parsed {
+        if !validate_dev_env_json_store_paths(env) {
+            return None;
+        }
+    }
+    Some(parsed)
+}
+
+fn collect_flake_files_inner(root: &Path, dir: &Path, skip_dirs: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if skip_dirs.contains(&name.as_ref()) {
+                continue;
+            }
+            collect_flake_files_inner(root, &path, skip_dirs, out);
+        } else if file_type.is_file()
+            && (path.extension().and_then(|e| e.to_str()) == Some("nix") || name == "flake.lock")
+        {
+            out.push(path);
+        }
+    }
+    if dir == root {
+        out.sort_by(|a, b| a.strip_prefix(root).ok().cmp(&b.strip_prefix(root).ok()));
+    }
+}
+
+pub fn collect_flake_files(dir: &Path, skip_dirs: &[&str]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_flake_files_inner(dir, dir, skip_dirs, &mut files);
+    files
+}
+
+fn push_dir_flake_contents(dir: &Path, skip_dirs: &[&str], out: &mut Vec<Vec<u8>>) {
+    for path in collect_flake_files(dir, skip_dirs) {
+        let rel = path.strip_prefix(dir).unwrap_or(&path);
+        out.push(rel.to_string_lossy().as_bytes().to_vec());
+        if let Ok(bytes) = std::fs::read(&path) {
+            out.push(bytes);
+        }
+    }
+}
+
 pub fn compute_agent_fingerprint(
     resolved: &ResolvedNixShell,
     nix_bin: &str,
     extra_nix_flags: &[String],
 ) -> String {
     let mut owned_parts: Vec<Vec<u8>> = Vec::new();
-    owned_parts.push(b"agent:v2".to_vec());
+    owned_parts.push(b"agent:v3".to_vec());
     owned_parts.push(
         resolved
             .agent_flake_nix
@@ -74,25 +141,7 @@ pub fn compute_agent_fingerprint(
             .to_vec(),
     );
     if let Some(agent_dir) = resolved.agent_flake_nix.parent() {
-        if let Ok(entries) = std::fs::read_dir(agent_dir) {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && (p.extension().and_then(|e| e.to_str()) == Some("nix")
-                            || p.file_name().and_then(|n| n.to_str()) == Some("flake.lock"))
-                })
-                .collect();
-            files.sort();
-            for path in files {
-                if let Some(name) = path.file_name() {
-                    owned_parts.push(name.to_string_lossy().as_bytes().to_vec());
-                }
-                if let Ok(bytes) = std::fs::read(&path) {
-                    owned_parts.push(bytes);
-                }
-            }
-        }
+        push_dir_flake_contents(agent_dir, &[".git", ".jj", "result"], &mut owned_parts);
     }
     owned_parts.push(nix_bin.as_bytes().to_vec());
     for flag in extra_nix_flags {
@@ -108,7 +157,7 @@ pub fn compute_project_fingerprint(
     extra_nix_flags: &[String],
 ) -> String {
     let mut owned_parts: Vec<Vec<u8>> = Vec::new();
-    owned_parts.push(b"project:v2".to_vec());
+    owned_parts.push(b"project:v3".to_vec());
     owned_parts.push(
         resolved
             .project_flake_uri
@@ -117,21 +166,9 @@ pub fn compute_project_fingerprint(
             .as_bytes()
             .to_vec(),
     );
-    if resolved.project_flake_uri.is_some() {
-        let proj_flake = resolved.project_root.join("flake.nix");
-        if proj_flake.is_file() {
-            owned_parts.push(b"project:flake.nix".to_vec());
-            if let Ok(bytes) = std::fs::read(&proj_flake) {
-                owned_parts.push(bytes);
-            }
-        }
-        let proj_lock = resolved.project_root.join("flake.lock");
-        if proj_lock.is_file() {
-            owned_parts.push(b"project:flake.lock".to_vec());
-            if let Ok(bytes) = std::fs::read(&proj_lock) {
-                owned_parts.push(bytes);
-            }
-        }
+    if let Some(proj_dir) = resolved.project_flake_dir.as_deref() {
+        owned_parts.push(proj_dir.to_string_lossy().as_bytes().to_vec());
+        push_dir_flake_contents(proj_dir, SKIP_DIRS, &mut owned_parts);
     }
     owned_parts.push(
         resolved
@@ -150,5 +187,5 @@ pub fn compute_project_fingerprint(
 }
 
 pub fn compute_merged_fingerprint(project_fp: &str, agent_fp: &str) -> String {
-    fingerprint_128_hex(&[b"merged:v2", project_fp.as_bytes(), agent_fp.as_bytes()])
+    fingerprint_128_hex(&[b"merged:v3", project_fp.as_bytes(), agent_fp.as_bytes()])
 }

@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::cache::{
     atomic_write_file, compute_agent_fingerprint, compute_merged_fingerprint,
-    compute_project_fingerprint, load_cached_json, read_file_capped, EnvCacheState,
-    MaterializedShell,
+    compute_project_fingerprint, load_cached_json, load_cached_project_json, read_file_capped,
+    EnvCacheState, MaterializedShell,
 };
 use crate::dev_env::{
     extract_bash_bin, merge_dev_envs, render_dev_env_script, validate_dev_env_json_store_paths,
@@ -20,14 +20,16 @@ use crate::flake::{
     DEFAULT_FLAKE_NIX, NO_DEVSHELL_SENTINEL,
 };
 use crate::host_env::{default_keep_env, default_scrub_patterns, filter_host_env, platform_info};
-use crate::process::{run_process_group, ExecError, ExecOutput, OutputChunkCallback};
+use crate::process::{
+    run_process_group, ExecError, ExecOptions, ExecOutput, FlakeSource, ProcessOptions,
+};
 use crate::{EnvInfo, Environment};
 
 const MAX_DEV_ENV_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const DEFAULT_ENV_BUILD_TIMEOUT_SECS: u64 = 300;
 
-const WRAPPER_SCRIPT: &str = r#"__mna_dev_env="$1"
+pub const WRAPPER_SCRIPT: &str = r#"__mna_dev_env="$1"
 __mna_cmd="$2"
 __mna_hook_log="$3"
 __mna_shell="$4"
@@ -37,17 +39,27 @@ __mna_cleanup() {
 }
 trap __mna_cleanup EXIT
 set +e
+export __MNA_PURE="$__mna_pure"
 . "$__mna_dev_env" >"$__mna_hook_log" 2>&1
 __mna_src_rc=$?
 if [ "$__mna_src_rc" -ne 0 ]; then
   cat "$__mna_hook_log" >&2
   exit "$__mna_src_rc"
 fi
-if [ "$__mna_pure" = "1" ]; then
-  export IN_NIX_SHELL=pure
+if [ "$__mna_shell" = "bash" ] || [ "$(basename "$__mna_shell")" = "bash" ]; then
+  (
+    __mna_run_cmd="$__mna_cmd"
+    unset __mna_dev_env __mna_cmd __mna_hook_log __mna_shell __mna_pure __mna_src_rc __MNA_PURE
+    unset -f __mna_cleanup
+    set --
+    eval -- "$__mna_run_cmd"
+  )
+  __mna_cmd_rc=$?
+else
+  unset __MNA_PURE
+  "$__mna_shell" -c "$__mna_cmd"
+  __mna_cmd_rc=$?
 fi
-"$__mna_shell" -c "$__mna_cmd"
-__mna_cmd_rc=$?
 exit "$__mna_cmd_rc"
 "#;
 
@@ -59,7 +71,6 @@ pub struct NixEnvironmentConfig {
     pub flake: Option<String>,
     pub devshell: Option<String>,
     pub disable_flake: bool,
-    pub nixpkgs_flake: String,
     pub pure: bool,
     pub keep_env: Vec<String>,
     pub scrub_env_patterns: Vec<String>,
@@ -81,7 +92,6 @@ impl Default for NixEnvironmentConfig {
             flake: None,
             devshell: None,
             disable_flake: false,
-            nixpkgs_flake: "nixpkgs".to_string(),
             pure: false,
             keep_env: default_keep_env(),
             scrub_env_patterns: default_scrub_patterns(),
@@ -107,7 +117,21 @@ pub struct PreparedCommand {
 pub struct NixEnvironment {
     pub config: NixEnvironmentConfig,
     cache: Arc<tokio::sync::Mutex<EnvCacheState>>,
-    cached_info: Arc<OnceLock<EnvInfo>>,
+}
+
+struct PrintDevEnvTarget<'a> {
+    exec_cwd: &'a Path,
+    expr: &'a str,
+    label: &'a str,
+    source: FlakeSource,
+    flake_path: &'a str,
+}
+
+struct BuildFailure {
+    merged_fp: String,
+    source: FlakeSource,
+    flake_path: String,
+    error: String,
 }
 
 impl NixEnvironment {
@@ -115,7 +139,6 @@ impl NixEnvironment {
         Self {
             config,
             cache: Arc::new(tokio::sync::Mutex::new(EnvCacheState::default())),
-            cached_info: Arc::new(OnceLock::new()),
         }
     }
 
@@ -147,9 +170,9 @@ impl NixEnvironment {
         &self,
         exec_cwd: &Path,
         project_root: &Path,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<PathBuf>, Option<String>) {
         if self.config.disable_flake {
-            return (None, None);
+            return (None, None, None);
         }
 
         if let Some(raw) = self.config.flake.as_deref().filter(|s| !s.is_empty()) {
@@ -157,26 +180,32 @@ impl NixEnvironment {
                 Some((b, a)) => (b, Some(a.to_string())),
                 None => (raw, self.config.devshell.clone()),
             };
-            let uri = if base.contains(':') || base == self.config.nixpkgs_flake {
-                base.to_string()
-            } else {
+            if !base.contains(':') {
                 let candidate = Path::new(base);
                 let joined = if candidate.is_absolute() {
                     candidate.to_path_buf()
                 } else {
                     exec_cwd.join(candidate)
                 };
-                resolve_local_flake_uri(&joined)
-            };
-            return (Some(uri), attr);
+                if joined.exists() {
+                    let dir = canonicalize_lossy(&joined);
+                    let uri = resolve_local_flake_uri(&dir);
+                    return (Some(uri), Some(dir), attr);
+                }
+            }
+            return (Some(base.to_string()), None, attr);
         }
 
         if project_root.join("flake.nix").is_file() {
             let uri = resolve_local_flake_uri(project_root);
-            return (Some(uri), self.config.devshell.clone());
+            return (
+                Some(uri),
+                Some(project_root.to_path_buf()),
+                self.config.devshell.clone(),
+            );
         }
 
-        (None, None)
+        (None, None, None)
     }
 
     /// Resolve paths without writing to disk.
@@ -196,17 +225,10 @@ impl NixEnvironment {
                     full
                 }
             }
-            None => {
-                let agent_dir = self
-                    .config
-                    .agent_dir
-                    .clone()
-                    .unwrap_or_else(default_agent_dir);
-                project_flake_path(&agent_dir, &project_root)
-            }
+            None => project_flake_path(&project_root),
         };
         let agent_flake_uri = flake_dir_uri(&agent_flake_nix);
-        let (project_flake_uri, devshell_attr) =
+        let (project_flake_uri, project_flake_dir, devshell_attr) =
             self.resolve_project_flake_target(&exec_cwd, &project_root);
 
         ResolvedNixShell {
@@ -216,6 +238,7 @@ impl NixEnvironment {
             agent_flake_nix,
             agent_flake_uri,
             project_flake_uri,
+            project_flake_dir,
             devshell_attr,
         }
     }
@@ -285,20 +308,22 @@ impl NixEnvironment {
 
     async fn run_print_dev_env_json(
         &self,
-        exec_cwd: &Path,
-        expr: &str,
-        label: &str,
+        target: PrintDevEnvTarget<'_>,
         host_env: &BTreeMap<String, String>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<DevEnvJson, ExecError> {
-        let prepared = self.prepare_json_command(expr, host_env);
+        let prepared = self.prepare_json_command(target.expr, host_env);
         let out = match run_process_group(
             &prepared.argv,
-            label,
-            exec_cwd,
-            &prepared.env,
-            self.config.env_build_timeout,
-            MAX_DEV_ENV_BYTES,
-            None,
+            target.label,
+            ProcessOptions {
+                cwd: target.exec_cwd,
+                env: &prepared.env,
+                timeout_secs: self.config.env_build_timeout,
+                max_output_bytes: MAX_DEV_ENV_BYTES,
+                on_chunk: None,
+                cancel,
+            },
         )
         .await
         {
@@ -309,11 +334,16 @@ impl NixEnvironment {
                 ..
             }) => {
                 let error = if partial_output.trim().is_empty() {
-                    format!("{label} timed out after {timeout_secs} seconds")
+                    format!("{} timed out after {timeout_secs} seconds", target.label)
                 } else {
-                    format!("{label} timed out after {timeout_secs} seconds:\n{partial_output}")
+                    format!(
+                        "{} timed out after {timeout_secs} seconds:\n{partial_output}",
+                        target.label
+                    )
                 };
                 return Err(ExecError::EnvBuildFailed {
+                    source: target.source,
+                    flake_path: target.flake_path.to_string(),
                     error,
                     lkg_available: false,
                 });
@@ -328,18 +358,22 @@ impl NixEnvironment {
                 out.stdout.trim().to_string()
             } else {
                 format!(
-                    "{label} exited with status {} and empty output",
-                    out.returncode
+                    "{} exited with status {} and empty output",
+                    target.label, out.returncode
                 )
             };
             return Err(ExecError::EnvBuildFailed {
+                source: target.source,
+                flake_path: target.flake_path.to_string(),
                 error,
                 lkg_available: false,
             });
         }
 
         serde_json::from_str::<DevEnvJson>(&out.stdout).map_err(|e| ExecError::EnvBuildFailed {
-            error: format!("failed to parse {label} JSON output: {e}"),
+            source: target.source,
+            flake_path: target.flake_path.to_string(),
+            error: format!("failed to parse {} JSON output: {e}", target.label),
             lkg_available: false,
         })
     }
@@ -351,6 +385,7 @@ impl NixEnvironment {
         agent_fp: &str,
         cache_dir: &Path,
         host_env: &BTreeMap<String, String>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<DevEnvJson, ExecError> {
         if let Some((fp, env)) = &state.agent_cache {
             if fp == agent_fp && validate_dev_env_json_store_paths(env) {
@@ -364,12 +399,18 @@ impl NixEnvironment {
         }
 
         let expr = build_flake_shell_expr(&resolved.agent_flake_uri, None, None);
+        let flake_path = resolved.agent_flake_nix.display().to_string();
         let parsed = self
             .run_print_dev_env_json(
-                &resolved.exec_cwd,
-                &expr,
-                "nix print-dev-env (agent)",
+                PrintDevEnvTarget {
+                    exec_cwd: &resolved.exec_cwd,
+                    expr: &expr,
+                    label: "nix print-dev-env (agent)",
+                    source: FlakeSource::Agent,
+                    flake_path: &flake_path,
+                },
                 host_env,
+                cancel,
             )
             .await?;
         if let Ok(raw) = serde_json::to_vec(&parsed) {
@@ -387,6 +428,7 @@ impl NixEnvironment {
         project_fp: &str,
         cache_dir: &Path,
         host_env: &BTreeMap<String, String>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<DevEnvJson>, ExecError> {
         let Some(proj_uri) = resolved.project_flake_uri.as_deref() else {
             return Ok(None);
@@ -405,9 +447,9 @@ impl NixEnvironment {
         }
 
         let disk_path = cache_dir.join(format!("project-{project_fp}.json"));
-        if let Some(cached) = load_cached_json(&disk_path) {
-            state.project_cache = Some((project_fp.to_string(), Some(cached.clone())));
-            return Ok(Some(cached));
+        if let Some(cached) = load_cached_project_json(&disk_path) {
+            state.project_cache = Some((project_fp.to_string(), cached.clone()));
+            return Ok(cached);
         }
 
         let expr = build_flake_shell_expr(
@@ -415,17 +457,27 @@ impl NixEnvironment {
             resolved.devshell_attr.as_deref(),
             Some(NO_DEVSHELL_SENTINEL),
         );
+        let flake_path = resolved
+            .project_flake_dir
+            .as_ref()
+            .map(|d| d.join("flake.nix").display().to_string())
+            .unwrap_or_else(|| proj_uri.to_string());
         match self
             .run_print_dev_env_json(
-                &resolved.exec_cwd,
-                &expr,
-                "nix print-dev-env (project)",
+                PrintDevEnvTarget {
+                    exec_cwd: &resolved.exec_cwd,
+                    expr: &expr,
+                    label: "nix print-dev-env (project)",
+                    source: FlakeSource::Project,
+                    flake_path: &flake_path,
+                },
                 host_env,
+                cancel,
             )
             .await
         {
             Ok(parsed) => {
-                if let Ok(raw) = serde_json::to_vec(&parsed) {
+                if let Ok(raw) = serde_json::to_vec(&Some(&parsed)) {
                     let _ = atomic_write_file(&disk_path, &raw);
                 }
                 state.project_materialize_count += 1;
@@ -435,6 +487,9 @@ impl NixEnvironment {
             Err(ExecError::EnvBuildFailed { error, .. })
                 if error.contains(NO_DEVSHELL_SENTINEL) =>
             {
+                if let Ok(raw) = serde_json::to_vec(&Option::<DevEnvJson>::None) {
+                    let _ = atomic_write_file(&disk_path, &raw);
+                }
                 state.project_cache = Some((project_fp.to_string(), None));
                 Ok(None)
             }
@@ -464,6 +519,7 @@ impl NixEnvironment {
             agent_flake_nix: canonicalize_lossy(&bootstrap_flake),
             agent_flake_uri: bootstrap_uri.clone(),
             project_flake_uri: None,
+            project_flake_dir: None,
             devshell_attr: None,
         };
         let fp = format!(
@@ -471,12 +527,18 @@ impl NixEnvironment {
             fingerprint_128_hex(&[DEFAULT_FLAKE_NIX.as_bytes()])
         );
         let expr = build_flake_shell_expr(&bootstrap_uri, None, None);
+        let flake_path = bootstrap_flake.display().to_string();
         let env = self
             .run_print_dev_env_json(
-                &bootstrap_resolved.exec_cwd,
-                &expr,
-                "nix print-dev-env (bootstrap)",
+                PrintDevEnvTarget {
+                    exec_cwd: &bootstrap_resolved.exec_cwd,
+                    expr: &expr,
+                    label: "nix print-dev-env (bootstrap)",
+                    source: FlakeSource::Agent,
+                    flake_path: &flake_path,
+                },
                 host_env,
+                None,
             )
             .await
             .ok()?;
@@ -499,8 +561,7 @@ impl NixEnvironment {
         resolved: &ResolvedNixShell,
         cache_dir: &Path,
         host_env: &BTreeMap<String, String>,
-        merged_fp: String,
-        error: String,
+        failure: BuildFailure,
     ) -> ExecError {
         if state.lkg.is_none() && state.bootstrap_lkg.is_none() {
             state.bootstrap_lkg = self
@@ -508,10 +569,14 @@ impl NixEnvironment {
                 .await;
         }
         let lkg_available = state.lkg.is_some() || state.bootstrap_lkg.is_some();
-        state.last_failed_fingerprint = Some(merged_fp);
-        state.last_failed_error = Some(error.clone());
+        state.last_failed_fingerprint = Some(failure.merged_fp);
+        state.last_failed_source = Some(failure.source);
+        state.last_failed_path = Some(failure.flake_path.clone());
+        state.last_failed_error = Some(failure.error.clone());
         ExecError::EnvBuildFailed {
-            error,
+            source: failure.source,
+            flake_path: failure.flake_path,
+            error: failure.error,
             lkg_available,
         }
     }
@@ -519,11 +584,24 @@ impl NixEnvironment {
     /// Materialize the merged Nix devShell by independently evaluating and JSON-caching
     /// project and agent flakes, then merging their environments in Rust.
     pub async fn materialize(&self, cwd: Option<&str>) -> Result<MaterializedShell, ExecError> {
+        self.materialize_with_cancel(cwd, None).await
+    }
+
+    async fn materialize_with_cancel(
+        &self,
+        cwd: Option<&str>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<MaterializedShell, ExecError> {
         let resolved = self.ensure_and_resolve(cwd)?;
         let agent_fp = self.compute_agent_fingerprint(&resolved);
         let project_fp = self.compute_project_fingerprint(&resolved);
         let merged_fp = compute_merged_fingerprint(&project_fp, &agent_fp);
-        let cache_dir = project_cache_dir(&resolved.agent_flake_nix, &resolved.project_root);
+        let agent_dir = self
+            .config
+            .agent_dir
+            .clone()
+            .unwrap_or_else(default_agent_dir);
+        let cache_dir = project_cache_dir(&agent_dir, &resolved.project_root);
         let host_env: BTreeMap<String, String> = std::env::vars().collect();
 
         let mut state = self.cache.lock().await;
@@ -538,19 +616,42 @@ impl NixEnvironment {
             .cloned()
         {
             state.last_failed_fingerprint = None;
+            state.last_failed_source = None;
+            state.last_failed_path = None;
             state.last_failed_error = None;
             return Ok(lkg);
         }
 
         let agent_env = match self
-            .load_or_materialize_agent(&mut state, &resolved, &agent_fp, &cache_dir, &host_env)
+            .load_or_materialize_agent(
+                &mut state,
+                &resolved,
+                &agent_fp,
+                &cache_dir,
+                &host_env,
+                cancel.clone(),
+            )
             .await
         {
             Ok(env) => env,
-            Err(ExecError::EnvBuildFailed { error, .. }) => {
+            Err(ExecError::EnvBuildFailed {
+                source,
+                flake_path,
+                error,
+                ..
+            }) => {
                 return Err(self
                     .record_build_failure(
-                        &mut state, &resolved, &cache_dir, &host_env, merged_fp, error,
+                        &mut state,
+                        &resolved,
+                        &cache_dir,
+                        &host_env,
+                        BuildFailure {
+                            merged_fp,
+                            source,
+                            flake_path,
+                            error,
+                        },
                     )
                     .await);
             }
@@ -558,14 +659,35 @@ impl NixEnvironment {
         };
 
         let project_env = match self
-            .load_or_materialize_project(&mut state, &resolved, &project_fp, &cache_dir, &host_env)
+            .load_or_materialize_project(
+                &mut state,
+                &resolved,
+                &project_fp,
+                &cache_dir,
+                &host_env,
+                cancel,
+            )
             .await
         {
             Ok(env_opt) => env_opt,
-            Err(ExecError::EnvBuildFailed { error, .. }) => {
+            Err(ExecError::EnvBuildFailed {
+                source,
+                flake_path,
+                error,
+                ..
+            }) => {
                 return Err(self
                     .record_build_failure(
-                        &mut state, &resolved, &cache_dir, &host_env, merged_fp, error,
+                        &mut state,
+                        &resolved,
+                        &cache_dir,
+                        &host_env,
+                        BuildFailure {
+                            merged_fp,
+                            source,
+                            flake_path,
+                            error,
+                        },
                     )
                     .await);
             }
@@ -588,6 +710,8 @@ impl NixEnvironment {
         state.materialize_count += 1;
         state.lkg = Some(mat.clone());
         state.last_failed_fingerprint = None;
+        state.last_failed_source = None;
+        state.last_failed_path = None;
         state.last_failed_error = None;
         Ok(mat)
     }
@@ -597,9 +721,8 @@ impl NixEnvironment {
         mat: &MaterializedShell,
         exec_cwd: &Path,
         command: &str,
-        timeout: Option<u64>,
         env_warning: Option<String>,
-        on_chunk: Option<OutputChunkCallback>,
+        opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
         let host_env: BTreeMap<String, String> = std::env::vars().collect();
         let exec_env = self.build_host_env(&host_env, self.config.pure);
@@ -622,11 +745,14 @@ impl NixEnvironment {
         let mut out = run_process_group(
             &argv,
             command,
-            exec_cwd,
-            &exec_env,
-            timeout.unwrap_or(self.config.timeout),
-            self.config.max_output_bytes,
-            on_chunk,
+            ProcessOptions {
+                cwd: exec_cwd,
+                env: &exec_env,
+                timeout_secs: opts.timeout.unwrap_or(self.config.timeout),
+                max_output_bytes: self.config.max_output_bytes,
+                on_chunk: opts.on_chunk,
+                cancel: opts.cancel,
+            },
         )
         .await?;
 
@@ -636,9 +762,7 @@ impl NixEnvironment {
     }
 
     fn compute_env_info(&self) -> EnvInfo {
-        let resolved = self
-            .ensure_and_resolve(None)
-            .unwrap_or_else(|_| self.resolve_shell(None));
+        let resolved = self.resolve_shell(None);
         let (system, release, machine) = platform_info();
         EnvInfo {
             cwd: resolved.exec_cwd.display().to_string(),
@@ -665,32 +789,38 @@ impl Environment for NixEnvironment {
     async fn execute_streaming(
         &self,
         command: &str,
-        cwd: Option<&str>,
-        timeout: Option<u64>,
-        on_chunk: Option<OutputChunkCallback>,
+        opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
-        let resolved = self.ensure_and_resolve(cwd)?;
+        let resolved = self.ensure_and_resolve(opts.cwd)?;
         let fp = self.compute_fingerprint(&resolved);
 
-        let fallback = {
+        let fallback = if opts.allow_lkg_fallback {
             let state = self.cache.lock().await;
             if state.last_failed_fingerprint.as_deref() == Some(fp.as_str()) {
+                let source = state.last_failed_source.unwrap_or(FlakeSource::Agent);
+                let flake_path = state
+                    .last_failed_path
+                    .clone()
+                    .unwrap_or_else(|| resolved.agent_flake_nix.display().to_string());
                 let last_err = state
                     .last_failed_error
                     .clone()
                     .unwrap_or_else(|| "unknown nix evaluation error".to_string());
                 let shell = state.lkg.clone().or_else(|| state.bootstrap_lkg.clone());
-                Some((shell, last_err))
+                Some((shell, source, flake_path, last_err))
             } else {
                 None
             }
+        } else {
+            None
         };
 
-        if let Some((maybe_shell, last_err)) = fallback {
+        if let Some((maybe_shell, source, flake_path, last_err)) = fallback {
             if let Some(shell) = maybe_shell {
                 let warning = format!(
-                    "Dedicated flake.nix ({}) failed to evaluate; running in last-known-good fallback shell until fixed. Last error:\n{}",
-                    resolved.agent_flake_nix.display(),
+                    "The {} ({}) failed to evaluate; running in last-known-good fallback shell until fixed. Last error:\n{}",
+                    source.as_str(),
+                    flake_path,
                     last_err
                 );
                 return self
@@ -698,26 +828,27 @@ impl Environment for NixEnvironment {
                         &shell,
                         &resolved.exec_cwd,
                         command,
-                        timeout,
                         Some(warning),
-                        on_chunk,
+                        opts,
                     )
                     .await;
             }
             return Err(ExecError::EnvBuildFailed {
+                source,
+                flake_path,
                 error: last_err,
                 lkg_available: false,
             });
         }
 
-        let mat = self.materialize(cwd).await?;
-        self.run_in_materialized_shell(&mat, &resolved.exec_cwd, command, timeout, None, on_chunk)
+        let mat = self
+            .materialize_with_cancel(opts.cwd, opts.cancel.clone())
+            .await?;
+        self.run_in_materialized_shell(&mat, &resolved.exec_cwd, command, None, opts)
             .await
     }
 
     fn env_info(&self) -> EnvInfo {
-        self.cached_info
-            .get_or_init(|| self.compute_env_info())
-            .clone()
+        self.compute_env_info()
     }
 }

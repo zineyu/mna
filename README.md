@@ -4,17 +4,17 @@
 
 ## 核心特性
 
-- **纯 Flake 管理默认 Shell**：内置模板 [nix/default-flake.nix](nix/default-flake.nix)（含 `bash`、`coreutils`、`findutils`、`gnugrep`、`gnused`、`diffutils`、`patch`、`git`、`ripgrep`、`fd`、`jq`、`python3` 及 `PAGER=cat` 等非交互环境变量）。
-- **按 Git 项目隔离专有 `flake.nix`**：
+- **纯 Flake 管理默认 Shell**：内置模板 [nix/default-flake.nix](nix/default-flake.nix)（基于 `pkgs.mkShellNoCC`，含 `bash`、`coreutils`、`findutils`、`gnugrep`、`gnused`、`diffutils`、`patch`、`git`、`ripgrep`、`fd`、`jq`、`python3` 及 `PAGER=cat` 等非交互环境变量）。
+- **项目内隐藏目录保存专有 `flake.nix`**：
   - 自动通过 `git rev-parse --show-toplevel` 检测项目根目录。
-  - 默认存放在 `~/.config/mini-nix-agent/projects/<repo>-<hash>/flake.nix`（可通过 `MINI_NIX_AGENT_DIR` / `--agent-dir` / `--agent-flake` 覆盖）。
-  - 同一仓库的不同子目录共享同一份专有 `flake.nix`，不会污染目标项目的 git 工作区。
+  - 默认存放在 `<project_root>/.mini-nix-agent/flake.nix`（自动写入 `.mini-nix-agent/.gitignore` 为 `*`，避免污染 git status；可通过 `--agent-flake` 覆盖）。
+  - 同一仓库的不同子目录共享同一份专有 `flake.nix`；缓存文件与 SQLite 会话数据库存放在 `~/.config/mini-nix-agent/`（可通过 `MINI_NIX_AGENT_DIR` / `--agent-dir` 覆盖）。
 - **运行时合并两个 `flake.nix`**：
   - 自动检测 `<project_root>/flake.nix`（git 跟踪使用 `git+file://`，未跟踪使用 `path:`；可用 `--flake` 显式指定或 `--no-flake` 禁用）。
-  - 通过 `nix develop --impure --expr ...` 使用 `pkgs.mkShell { inputsFrom = [ projectShell agentShell ]; env = ...; }` 动态合并两者的 `packages`、`env` 与 `shellHook`。
+  - 分别通过 `nix print-dev-env --json --impure --expr ...` 求值并独立缓存两份 devShell，在 Rust 侧合并 `packages`（`PATH` 等路径变量）、`env`、`bashFunctions` 与 `shellHook`，在同一个 bash 会话中执行命令以保留非导出变量、数组与函数。
   - 若项目没有 `flake.nix`（或 flake 没有 `devShells`），自动回退为单独使用专有 `flake.nix`。
 - **允许 Agent 编辑自身环境**：系统提示词直接给出 `{{ agent_flake_nix }}` 的绝对路径，并明确说明 Agent 可以编辑该 `flake.nix` 来添加 `inputs`、`packages`、`env` 或 `shellHook`，修改在下一条命令立即生效。
-- **隔离与安全**：默认清理 `*_API_KEY`、`*_SECRET*`、`*_TOKEN`、`AWS_SECRET_ACCESS_KEY` 等环境变量；`--pure` 启用 `--ignore-environment` 并保留必要环境变量；每次命令在独立进程组运行，超时自动 `killpg(SIGKILL)`。
+- **环境变量过滤与进程控制**：默认清理 `*_API_KEY`、`*_SECRET*`、`*_TOKEN`、`*_PASSWORD`、`*_CREDENTIAL*`、`*_AUTH*`、`*_PRIVATE_KEY*`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`DATABASE_URL`、`REDIS_URL`、`GITHUB_PAT`、`SSH_AUTH_SOCK` 等变量；`--pure` 仅保留白名单环境变量并设置 `IN_NIX_SHELL=pure`（不隔离文件系统或网络）。每次命令在独立进程组运行，超时或收到 `SIGINT`/`SIGTERM` 时自动 `killpg`。
 
 ## 快速开始
 

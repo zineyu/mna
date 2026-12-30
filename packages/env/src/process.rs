@@ -4,9 +4,24 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use thiserror::Error;
+use std::fmt;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlakeSource {
+    Agent,
+    Project,
+}
+
+impl FlakeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "dedicated agent flake",
+            Self::Project => "project flake",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputStream {
@@ -15,6 +30,15 @@ pub enum OutputStream {
 }
 
 pub type OutputChunkCallback = Arc<dyn Fn(OutputStream, &str) + Send + Sync>;
+
+#[derive(Default)]
+pub struct ExecOptions<'a> {
+    pub cwd: Option<&'a str>,
+    pub timeout: Option<u64>,
+    pub allow_lkg_fallback: bool,
+    pub on_chunk: Option<OutputChunkCallback>,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExecOutput {
@@ -41,18 +65,61 @@ impl ExecOutput {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ExecError {
-    #[error("command timed out after {timeout_secs} seconds")]
     Timeout {
         command: String,
         timeout_secs: u64,
         partial_output: String,
     },
-    #[error("nix environment evaluation failed: {error}")]
-    EnvBuildFailed { error: String, lkg_available: bool },
-    #[error("failed to execute command: {0}")]
-    Spawn(#[from] std::io::Error),
+    Cancelled {
+        command: String,
+        partial_output: String,
+    },
+    EnvBuildFailed {
+        source: FlakeSource,
+        flake_path: String,
+        error: String,
+        lkg_available: bool,
+    },
+    Spawn(std::io::Error),
+}
+
+impl fmt::Display for ExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout { timeout_secs, .. } => {
+                write!(f, "command timed out after {timeout_secs} seconds")
+            }
+            Self::Cancelled { .. } => write!(f, "command cancelled"),
+            Self::EnvBuildFailed {
+                source,
+                flake_path,
+                error,
+                ..
+            } => write!(
+                f,
+                "{} nix environment evaluation failed ({flake_path}): {error}",
+                source.as_str()
+            ),
+            Self::Spawn(err) => write!(f, "failed to execute command: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ExecError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Spawn(err)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -196,21 +263,86 @@ async fn finish_reader(
     }
 }
 
+async fn kill_and_drain(
+    child: &mut tokio::process::Child,
+    child_pid: libc::pid_t,
+    stdout_handle: Option<tokio::task::JoinHandle<(String, usize)>>,
+    stderr_handle: Option<tokio::task::JoinHandle<(String, usize)>>,
+) -> String {
+    if child_pid > 0 {
+        unsafe {
+            libc::killpg(child_pid, libc::SIGTERM);
+        }
+    }
+    if tokio::time::timeout(Duration::from_millis(200), child.wait())
+        .await
+        .is_err()
+    {
+        if child_pid > 0 {
+            unsafe {
+                libc::killpg(child_pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.wait().await;
+    }
+    let drain = Some(Duration::from_millis(200));
+    let (stdout, _) = finish_reader(stdout_handle, drain).await;
+    let (stderr, _) = finish_reader(stderr_handle, drain).await;
+    combine_output(&stdout, &stderr)
+}
+
+async fn wait_for_cancel(cancel: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match cancel.as_mut() {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+pub struct ProcessOptions<'a> {
+    pub cwd: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub on_chunk: Option<OutputChunkCallback>,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
 pub async fn run_process_group(
     argv: &[String],
     command_label: &str,
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    timeout_secs: u64,
-    max_output_bytes: usize,
-    on_chunk: Option<OutputChunkCallback>,
+    opts: ProcessOptions<'_>,
 ) -> Result<ExecOutput, ExecError> {
+    let ProcessOptions {
+        cwd,
+        env,
+        timeout_secs,
+        max_output_bytes,
+        on_chunk,
+        mut cancel,
+    } = opts;
     let (program, args) = argv.split_first().ok_or_else(|| {
         ExecError::Spawn(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "empty command argv",
         ))
     })?;
+
+    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(ExecError::Cancelled {
+            command: command_label.to_string(),
+            partial_output: String::new(),
+        });
+    }
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -221,7 +353,7 @@ pub async fn run_process_group(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Place the child into its own session/process group so timeouts kill descendants too.
+    // Place the child into its own session/process group so timeouts/cancels kill descendants too.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -243,8 +375,8 @@ pub async fn run_process_group(
         .map(|r| spawn_async_reader(r, OutputStream::Stderr, max_output_bytes, on_chunk));
 
     let timeout_duration = Duration::from_secs(timeout_secs.max(1));
-    match tokio::time::timeout(timeout_duration, child.wait()).await {
-        Ok(wait_res) => {
+    tokio::select! {
+        wait_res = child.wait() => {
             let status = wait_res?;
             let (stdout, truncated_stdout_bytes) = finish_reader(stdout_handle, None).await;
             let (stderr, truncated_stderr_bytes) = finish_reader(stderr_handle, None).await;
@@ -258,30 +390,19 @@ pub async fn run_process_group(
                 truncated_stderr_bytes,
             })
         }
-        Err(_) => {
-            if child_pid > 0 {
-                unsafe {
-                    libc::killpg(child_pid, libc::SIGTERM);
-                }
-            }
-            if tokio::time::timeout(Duration::from_millis(200), child.wait())
-                .await
-                .is_err()
-            {
-                if child_pid > 0 {
-                    unsafe {
-                        libc::killpg(child_pid, libc::SIGKILL);
-                    }
-                }
-                let _ = child.wait().await;
-            }
-            let drain = Some(Duration::from_millis(200));
-            let (stdout, _) = finish_reader(stdout_handle, drain).await;
-            let (stderr, _) = finish_reader(stderr_handle, drain).await;
+        _ = tokio::time::sleep(timeout_duration) => {
+            let partial_output = kill_and_drain(&mut child, child_pid, stdout_handle, stderr_handle).await;
             Err(ExecError::Timeout {
                 command: command_label.to_string(),
                 timeout_secs,
-                partial_output: combine_output(&stdout, &stderr),
+                partial_output,
+            })
+        }
+        _ = wait_for_cancel(&mut cancel) => {
+            let partial_output = kill_and_drain(&mut child, child_pid, stdout_handle, stderr_handle).await;
+            Err(ExecError::Cancelled {
+                command: command_label.to_string(),
+                partial_output,
             })
         }
     }

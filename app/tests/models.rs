@@ -233,9 +233,12 @@ async fn openai_tool_calling_round_trip() {
                 id: "prev_1".to_string(),
                 name: "bash".to_string(),
                 arguments: json!({ "command": "pwd" }),
+                thought_signatures: None,
             }],
             tool_call_id: None,
             tool_name: None,
+            reasoning_content: None,
+            thought_signatures: Vec::new(),
             extra: Default::default(),
         },
         Message {
@@ -245,6 +248,8 @@ async fn openai_tool_calling_round_trip() {
             tool_calls: Vec::new(),
             tool_call_id: Some("prev_1".to_string()),
             tool_name: Some("bash".to_string()),
+            reasoning_content: None,
+            thought_signatures: Vec::new(),
             extra: Default::default(),
         },
     ];
@@ -293,6 +298,9 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
         base_url: Some(base_url),
         api_key: Some("k".to_string()),
         prompt_caching: true,
+        input_cost_per_million: 3.0,
+        cached_input_cost_per_million: Some(0.3),
+        output_cost_per_million: 15.0,
         ..Default::default()
     })
     .unwrap();
@@ -343,6 +351,8 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
         "last message should have cache_control breakpoint: {body}"
     );
     assert_eq!(model.stats().cached_tokens, 400);
+    // genai normalizes Anthropic prompt_tokens = input_tokens (500) + cache_read (400) = 900.
+    assert!((model.stats().cost - 0.00222).abs() < 1e-9);
 }
 
 #[tokio::test]

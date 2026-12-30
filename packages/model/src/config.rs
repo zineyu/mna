@@ -35,6 +35,8 @@ pub struct ModelConfig {
     #[serde(default)]
     pub input_cost_per_million: f64,
     #[serde(default)]
+    pub cached_input_cost_per_million: Option<f64>,
+    #[serde(default)]
     pub output_cost_per_million: f64,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -57,6 +59,7 @@ impl Default for ModelConfig {
             timeout: default_timeout(),
             max_retries: default_max_retries(),
             input_cost_per_million: 0.0,
+            cached_input_cost_per_million: None,
             output_cost_per_million: 0.0,
             base_url: None,
             api_key: None,

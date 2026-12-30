@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const DEFAULT_FLAKE_NIX: &str = include_str!("../../../nix/default-flake.nix");
+pub const AGENT_FLAKE_DIR_NAME: &str = ".mini-nix-agent";
 pub const NO_DEVSHELL_SENTINEL: &str = "__MNA_NO_DEVSHELL__";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +13,7 @@ pub struct ResolvedNixShell {
     pub agent_flake_nix: PathBuf,
     pub agent_flake_uri: String,
     pub project_flake_uri: Option<String>,
+    pub project_flake_dir: Option<PathBuf>,
     pub devshell_attr: Option<String>,
 }
 
@@ -146,32 +148,19 @@ pub fn project_slug_and_hash(project_root: &Path) -> String {
     format!("{slug}-{hash:08x}")
 }
 
-pub fn project_flake_dir(agent_dir: &Path, project_root: &Path) -> PathBuf {
-    agent_dir
-        .join("projects")
-        .join(project_slug_and_hash(project_root))
+pub fn project_flake_dir(project_root: &Path) -> PathBuf {
+    canonicalize_lossy(project_root).join(AGENT_FLAKE_DIR_NAME)
 }
 
-pub fn project_flake_path(agent_dir: &Path, project_root: &Path) -> PathBuf {
-    project_flake_dir(agent_dir, project_root).join("flake.nix")
+pub fn project_flake_path(project_root: &Path) -> PathBuf {
+    project_flake_dir(project_root).join("flake.nix")
 }
 
 /// Resolve the cache directory for materialized `dev-env` scripts.
-/// Never places cache files inside `agent_flake_dir` so `path:` flake evaluation stays clean.
-pub fn project_cache_dir(agent_flake_nix: &Path, project_root: &Path) -> PathBuf {
-    if let Some(slug_dir) = agent_flake_nix.parent() {
-        if let Some(projects_dir) = slug_dir.parent() {
-            if projects_dir.file_name().and_then(|s| s.to_str()) == Some("projects") {
-                if let Some(agent_dir) = projects_dir.parent() {
-                    if let Some(slug) = slug_dir.file_name() {
-                        return agent_dir.join("cache").join(slug);
-                    }
-                }
-            }
-        }
-    }
-    std::env::temp_dir()
-        .join("mini-nix-agent-cache")
+/// Keeps cache files outside `.mini-nix-agent/` so `path:` flake evaluation stays clean.
+pub fn project_cache_dir(agent_dir: &Path, project_root: &Path) -> PathBuf {
+    agent_dir
+        .join("cache")
         .join(project_slug_and_hash(project_root))
 }
 
@@ -187,6 +176,12 @@ pub fn ensure_project_flake_file(
     }
     if let Some(parent) = flake_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
+        if parent.file_name().and_then(|n| n.to_str()) == Some(AGENT_FLAKE_DIR_NAME) {
+            let gitignore = parent.join(".gitignore");
+            if !gitignore.exists() {
+                std::fs::write(gitignore, "*\n")?;
+            }
+        }
     }
 
     let content = format!(

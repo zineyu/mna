@@ -17,10 +17,25 @@ pub fn default_keep_env() -> Vec<String> {
 }
 
 pub fn default_scrub_patterns() -> Vec<String> {
-    ["*_API_KEY", "*_SECRET*", "*_TOKEN", "AWS_SECRET_ACCESS_KEY"]
-        .into_iter()
-        .map(ToString::to_string)
-        .collect()
+    [
+        "*_API_KEY",
+        "*_SECRET*",
+        "*_TOKEN",
+        "*_PASSWORD",
+        "*_PASSWD",
+        "*_CREDENTIAL*",
+        "*_AUTH*",
+        "*_PRIVATE_KEY*",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "GITHUB_PAT",
+        "SSH_AUTH_SOCK",
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect()
 }
 
 /// Simple wildcard matcher supporting `*` and `?`.

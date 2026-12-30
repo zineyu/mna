@@ -137,10 +137,19 @@ impl GenAiModel {
                 Role::System => system_parts.push(message.content.as_str()),
                 Role::User => chat_messages.push(ChatMessage::user(message.content.clone())),
                 Role::Assistant => {
-                    if message.tool_calls.is_empty() {
+                    if message.tool_calls.is_empty()
+                        && message.reasoning_content.is_none()
+                        && message.thought_signatures.is_empty()
+                    {
                         chat_messages.push(ChatMessage::assistant(message.content.clone()));
                     } else {
                         let mut parts = Vec::new();
+                        if let Some(reasoning) = &message.reasoning_content {
+                            parts.push(ContentPart::ReasoningContent(reasoning.clone()));
+                        }
+                        for sig in &message.thought_signatures {
+                            parts.push(ContentPart::ThoughtSignature(sig.clone()));
+                        }
                         if !message.content.is_empty() {
                             parts.push(ContentPart::Text(message.content.clone()));
                         }
@@ -149,7 +158,7 @@ impl GenAiModel {
                                 call_id: tc.id.clone(),
                                 fn_name: tc.name.clone(),
                                 fn_arguments: tc.arguments.clone(),
-                                thought_signatures: None,
+                                thought_signatures: tc.thought_signatures.clone(),
                             }));
                         }
                         chat_messages
@@ -237,8 +246,12 @@ impl Model for GenAiModel {
                     let retryable = is_retryable_error(&err);
                     last_error = Some(err);
                     if retryable && attempt + 1 < attempts {
-                        let backoff = (1u64 << attempt.min(3)).min(8);
-                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                        let base_ms = ((1u64 << attempt.min(3)).min(8)) * 1000;
+                        let jitter_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| (d.subsec_nanos() as u64) % 500)
+                            .unwrap_or(0);
+                        tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
                         continue;
                     }
                     break;
@@ -261,20 +274,45 @@ impl Model for GenAiModel {
             .unwrap_or(0)
             .max(0) as u64;
         let completion_tokens = response.usage.completion_tokens.unwrap_or(0).max(0) as u64;
-        let tool_calls: Vec<ToolCall> = response
-            .tool_calls()
-            .into_iter()
-            .map(|tc| ToolCall {
-                id: tc.call_id.clone(),
-                name: tc.fn_name.clone(),
-                arguments: tc.fn_arguments.clone(),
-            })
-            .collect();
-        let content = response.into_texts().join("\n");
+
+        let mut text_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut thought_signatures = Vec::new();
+        let mut reasoning_parts = Vec::new();
+        if let Some(rc) = response.reasoning_content {
+            if !rc.is_empty() {
+                reasoning_parts.push(rc);
+            }
+        }
+        for part in response.content {
+            match part {
+                ContentPart::Text(t) => text_parts.push(t),
+                ContentPart::ToolCall(tc) => tool_calls.push(ToolCall {
+                    id: tc.call_id,
+                    name: tc.fn_name,
+                    arguments: tc.fn_arguments,
+                    thought_signatures: tc.thought_signatures,
+                }),
+                ContentPart::ThoughtSignature(sig) => thought_signatures.push(sig),
+                ContentPart::ReasoningContent(rc) if !rc.is_empty() => {
+                    reasoning_parts.push(rc);
+                }
+                _ => {}
+            }
+        }
+        let content = text_parts.join("\n");
+        let reasoning_content = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n"));
+
+        let cached_input_rate = self
+            .config
+            .cached_input_cost_per_million
+            .unwrap_or(self.config.input_cost_per_million);
         let call_cost = compute_cost(
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             self.config.input_cost_per_million,
+            cached_input_rate,
             self.config.output_cost_per_million,
         );
 
@@ -302,6 +340,8 @@ impl Model for GenAiModel {
         Ok(ModelResponse {
             content,
             tool_calls,
+            reasoning_content,
+            thought_signatures,
             extra,
         })
     }

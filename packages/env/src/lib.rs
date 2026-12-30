@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use cache::{
-    compute_agent_fingerprint, compute_merged_fingerprint, compute_project_fingerprint,
-    MaterializedShell,
+    collect_flake_files, compute_agent_fingerprint, compute_merged_fingerprint,
+    compute_project_fingerprint, MaterializedShell,
 };
 pub use dev_env::{
     extract_bash_bin, merge_dev_envs, render_dev_env_script, shell_single_quote,
@@ -20,15 +20,15 @@ pub use flake::{
     build_flake_shell_expr, default_agent_dir, detect_project_root, ensure_project_flake_file,
     fingerprint_128_hex, nix_string_literal, percent_encode_uri_path, project_cache_dir,
     project_flake_dir, project_flake_path, project_slug_and_hash, ResolvedNixShell,
-    DEFAULT_FLAKE_NIX,
+    AGENT_FLAKE_DIR_NAME, DEFAULT_FLAKE_NIX,
 };
 pub use host_env::{
     default_keep_env, default_scrub_patterns, filter_host_env, glob_match, platform_info,
 };
-pub use nix::{NixEnvironment, NixEnvironmentConfig, PreparedCommand};
+pub use nix::{NixEnvironment, NixEnvironmentConfig, PreparedCommand, WRAPPER_SCRIPT};
 pub use process::{
-    combine_output, run_process_group, BoundedByteBuffer, ExecError, ExecOutput,
-    OutputChunkCallback, OutputStream,
+    combine_output, run_process_group, BoundedByteBuffer, ExecError, ExecOptions, ExecOutput,
+    FlakeSource, OutputChunkCallback, OutputStream, ProcessOptions,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,15 +54,21 @@ pub trait Environment: Send + Sync {
         cwd: Option<&str>,
         timeout: Option<u64>,
     ) -> Result<ExecOutput, ExecError> {
-        self.execute_streaming(command, cwd, timeout, None).await
+        self.execute_streaming(
+            command,
+            ExecOptions {
+                cwd,
+                timeout,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn execute_streaming(
         &self,
         command: &str,
-        cwd: Option<&str>,
-        timeout: Option<u64>,
-        on_chunk: Option<OutputChunkCallback>,
+        opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError>;
 
     fn env_info(&self) -> EnvInfo;

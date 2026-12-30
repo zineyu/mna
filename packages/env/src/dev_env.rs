@@ -70,6 +70,11 @@ const TOOLCHAIN_IDENTITY_VARS: &[&str] = &[
     "OBJDUMP",
     "NIX_CC",
     "NIX_BINTOOLS",
+    "NIX_HARDENING_ENABLE",
+    "NIX_ENFORCE_NO_NATIVE",
+    "CONFIG_SHELL",
+    "IN_NIX_SHELL",
+    "SHELL",
     "stdenv",
     "name",
     "out",
@@ -318,6 +323,9 @@ pub fn render_dev_env_script(env: &DevEnvJson) -> String {
     out.push_str("export TMPDIR=\"$NIX_BUILD_TOP\"\n");
     out.push_str("export TEMP=\"$NIX_BUILD_TOP\"\n");
     out.push_str("export TEMPDIR=\"$NIX_BUILD_TOP\"\n");
+    out.push_str("if [ \"${__MNA_PURE:-0}\" = \"1\" ]; then\n");
+    out.push_str("  export IN_NIX_SHELL=pure\n");
+    out.push_str("fi\n");
     out.push_str("eval \"${shellHook:-}\"\n");
     out
 }
@@ -348,16 +356,28 @@ pub fn extract_bash_bin(env: &DevEnvJson, host_env: &BTreeMap<String, String>) -
 }
 
 pub fn validate_dev_env_json_store_paths(env: &DevEnvJson) -> bool {
-    if let Some(path_val) = env.variables.get("PATH").and_then(DevEnvVar::as_str_value) {
-        for entry in path_val.split(':') {
-            if entry.starts_with("/nix/store/") && !Path::new(entry).exists() {
-                return false;
+    for key in COLON_PATH_VARS {
+        if let Some(val) = env.variables.get(*key).and_then(DevEnvVar::as_str_value) {
+            for entry in val.split(':') {
+                if entry.starts_with("/nix/store/") && !Path::new(entry).exists() {
+                    return false;
+                }
             }
         }
     }
-    if let Some(bash_val) = env.variables.get("BASH").and_then(DevEnvVar::as_str_value) {
-        if bash_val.starts_with("/nix/store/") && !Path::new(bash_val).exists() {
-            return false;
+    for key in [
+        "BASH",
+        "CONFIG_SHELL",
+        "CC",
+        "CXX",
+        "NIX_CC",
+        "NIX_BINTOOLS",
+        "stdenv",
+    ] {
+        if let Some(val) = env.variables.get(key).and_then(DevEnvVar::as_str_value) {
+            if val.starts_with("/nix/store/") && !Path::new(val).exists() {
+                return false;
+            }
         }
     }
     true

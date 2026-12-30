@@ -3,32 +3,38 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use clap::Parser;
-use mini_nix_agent::agent::{
-    build_model_context, check_submission, Agent, AgentConfig, ExitStatus,
-};
+use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::cli::{Cli, Commands};
-use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
-use mini_nix_agent::model::{DeterministicModel, DeterministicStep, Message, Role, ToolCall};
+use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOptions, ExecOutput, FlakeSource};
+use mini_nix_agent::model::{DeterministicModel, DeterministicStep, Role, ToolCall};
 use mini_nix_agent::trajectory::save_trajectory;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const FAKE_AGENT_FLAKE: &str = "/tmp/mini-nix-agent/projects/demo-12345678/flake.nix";
+const FAKE_AGENT_FLAKE: &str = "/workspace/.mini-nix-agent/flake.nix";
 
 struct FakeEnv {
     responses: Mutex<VecDeque<Result<ExecOutput, ExecError>>>,
     commands: Arc<Mutex<Vec<String>>>,
+    lkg_flags: Arc<Mutex<Vec<bool>>>,
 }
 
+type SharedVec<T> = Arc<Mutex<Vec<T>>>;
+
 impl FakeEnv {
-    fn new(responses: Vec<Result<ExecOutput, ExecError>>) -> (Self, Arc<Mutex<Vec<String>>>) {
+    fn new(
+        responses: Vec<Result<ExecOutput, ExecError>>,
+    ) -> (Self, SharedVec<String>, SharedVec<bool>) {
         let commands = Arc::new(Mutex::new(Vec::new()));
+        let lkg_flags = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 responses: Mutex::new(VecDeque::from(responses)),
                 commands: Arc::clone(&commands),
+                lkg_flags: Arc::clone(&lkg_flags),
             },
             commands,
+            lkg_flags,
         )
     }
 }
@@ -38,11 +44,10 @@ impl Environment for FakeEnv {
     async fn execute_streaming(
         &self,
         command: &str,
-        _cwd: Option<&str>,
-        _timeout: Option<u64>,
-        _on_chunk: Option<OutputChunkCallback>,
+        opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
         self.commands.lock().unwrap().push(command.to_string());
+        self.lkg_flags.lock().unwrap().push(opts.allow_lkg_fallback);
         self.responses
             .lock()
             .unwrap()
@@ -77,33 +82,17 @@ async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
     let model = det_steps_model(
         vec![
             DeterministicStep::tool_call("c1", "bash", json!({ "command": "ls -la" })),
-            DeterministicStep::tool_call(
-                "c2",
-                "bash",
-                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo 'All done!'" }),
-            ),
+            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "All done!" })),
         ],
         0.1,
     );
-    let (env, commands) = FakeEnv::new(vec![
-        Ok(ExecOutput::from_combined("README.md\n", 0)),
-        Ok(ExecOutput::from_combined(
-            "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nAll done!\n",
-            0,
-        )),
-    ]);
+    let (env, commands, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let run_res = agent.run("Inspect the repo").await.unwrap();
     assert_eq!(run_res.exit_status, ExitStatus::Submitted);
-    assert!(run_res.result.contains("All done!"));
-    assert_eq!(
-        *commands.lock().unwrap(),
-        vec![
-            "ls -la",
-            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo 'All done!'"
-        ]
-    );
+    assert_eq!(run_res.result, "All done!");
+    assert_eq!(*commands.lock().unwrap(), vec!["ls -la"]);
 
     let sys = &agent.messages[0].content;
     assert!(sys.contains(FAKE_AGENT_FLAKE));
@@ -130,44 +119,60 @@ async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
 }
 
 #[tokio::test]
-async fn agent_recovers_from_format_errors() {
+async fn agent_recovers_from_format_errors_and_executes_multiple_calls_sequentially() {
     let model = det_steps_model(
         vec![
             DeterministicStep::text("No tool call here."),
             DeterministicStep::tool_calls(
-                "Two calls",
+                "Two calls then submit plus trailing",
                 vec![
                     ToolCall {
                         id: "m1".to_string(),
                         name: "bash".to_string(),
                         arguments: json!({ "command": "echo 1" }),
+                        thought_signatures: None,
                     },
                     ToolCall {
                         id: "m2".to_string(),
+                        name: "submit".to_string(),
+                        arguments: json!({ "summary": "done" }),
+                        thought_signatures: None,
+                    },
+                    ToolCall {
+                        id: "m3".to_string(),
                         name: "bash".to_string(),
-                        arguments: json!({ "command": "echo 2" }),
+                        arguments: json!({ "command": "echo should_skip" }),
+                        thought_signatures: None,
                     },
                 ],
             ),
-            DeterministicStep::tool_call("s1", "submit", json!({ "summary": "done" })),
         ],
         0.0,
     );
-    let (env, commands) = FakeEnv::new(vec![]);
+    let (env, commands, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
-    let res = agent.run("Test format errors").await.unwrap();
+    let res = agent.run("Test sequential tool calls").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert!(commands.lock().unwrap().is_empty());
+    assert_eq!(res.result, "done");
+    assert_eq!(*commands.lock().unwrap(), vec!["echo 1"]);
     assert!(agent.messages[3]
         .content
-        .contains("invoke exactly one tool call"));
-    assert!(agent.messages[5]
-        .content
-        .contains("exactly one tool call per turn"));
-    assert!(agent.messages[6]
-        .content
-        .contains("exactly one tool call per turn"));
+        .contains("invoke at least one tool call"));
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("m1")));
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("m2")));
+    let m3 = agent
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("m3"))
+        .unwrap();
+    assert!(m3.content.contains("Skipped"));
 }
 
 #[tokio::test]
@@ -175,30 +180,20 @@ async fn agent_recovers_from_timeout() {
     let model = det_steps_model(
         vec![
             DeterministicStep::tool_call("c1", "bash", json!({ "command": "sleep 10" })),
-            DeterministicStep::tool_call(
-                "c2",
-                "bash",
-                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo recovered" }),
-            ),
+            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "recovered" })),
         ],
         0.0,
     );
-    let (env, _) = FakeEnv::new(vec![
-        Err(ExecError::Timeout {
-            command: "sleep 10".to_string(),
-            timeout_secs: 2,
-            partial_output: "partial log".to_string(),
-        }),
-        Ok(ExecOutput::from_combined(
-            "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nrecovered\n",
-            0,
-        )),
-    ]);
+    let (env, _, _) = FakeEnv::new(vec![Err(ExecError::Timeout {
+        command: "sleep 10".to_string(),
+        timeout_secs: 2,
+        partial_output: "partial log".to_string(),
+    })]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Handle timeout").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert!(res.result.contains("recovered"));
+    assert_eq!(res.result, "recovered");
     assert!(agent.messages[3]
         .content
         .contains("timed out after 2 seconds"));
@@ -206,21 +201,20 @@ async fn agent_recovers_from_timeout() {
 }
 
 #[tokio::test]
-async fn agent_recovers_from_env_build_failed() {
+async fn agent_recovers_from_env_build_failed_with_source_attribution_and_lkg_flag() {
     let model = det_steps_model(
         vec![
             DeterministicStep::tool_call("c1", "bash", json!({ "command": "echo first" })),
             DeterministicStep::tool_call("c2", "bash", json!({ "command": "echo fix" })),
-            DeterministicStep::tool_call(
-                "c3",
-                "bash",
-                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo fixed" }),
-            ),
+            DeterministicStep::tool_call("c3", "bash", json!({ "command": "echo ok" })),
+            DeterministicStep::tool_call("c4", "submit", json!({ "summary": "fixed" })),
         ],
         0.0,
     );
-    let (env, _) = FakeEnv::new(vec![
+    let (env, _, lkg_flags) = FakeEnv::new(vec![
         Err(ExecError::EnvBuildFailed {
+            source: FlakeSource::Project,
+            flake_path: "/workspace/flake.nix".to_string(),
             error: "syntax error, unexpected ';'".to_string(),
             lkg_available: true,
         }),
@@ -230,24 +224,22 @@ async fn agent_recovers_from_env_build_failed() {
             returncode: 0,
             ..Default::default()
         }),
-        Ok(ExecOutput::from_combined(
-            "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nfixed\n",
-            0,
-        )),
+        Ok(ExecOutput::from_combined("ok\n", 0)),
     ]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
-    let res = agent.run("Repair flake").await.unwrap();
+    let res = agent.run("Repair project flake").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
+    assert_eq!(*lkg_flags.lock().unwrap(), vec![false, true, true]);
+    assert!(agent.messages[3].content.contains("project flake"));
+    assert!(agent.messages[3].content.contains("/workspace/flake.nix"));
     assert!(agent.messages[3].content.contains("syntax error"));
-    assert!(agent.messages[3].content.contains("last-known-good"));
     assert!(agent.messages[5].content.contains("[Environment Warning]"));
-    assert!(agent.messages[5].content.contains("LKG fallback shell"));
-    assert!(res.result.contains("fixed"));
+    assert_eq!(res.result, "fixed");
 }
 
 #[tokio::test]
-async fn agent_enforces_step_and_cost_limits() {
+async fn agent_enforces_step_and_cost_limits_without_polluting_history() {
     let cfg_step = AgentConfig {
         step_limit: 1,
         ..Default::default()
@@ -259,11 +251,49 @@ async fn agent_enforces_step_and_cost_limits() {
         ],
         0.0,
     );
-    let (env_step, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
+    let (env_step, _, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
     let mut agent_step = Agent::new(model_step, Box::new(env_step), cfg_step);
     let res_step = agent_step.run("Hit step limit").await.unwrap();
     assert_eq!(res_step.exit_status, ExitStatus::LimitsExceeded);
     assert!(res_step.result.contains("Step limit reached"));
+    assert!(agent_step
+        .messages
+        .iter()
+        .all(|m| !m.content.contains("Step limit reached")));
+
+    let saved_msgs = agent_step.messages.clone();
+    let saved_stats = agent_step.model.stats();
+    let model_resume = det_steps_model(
+        vec![
+            DeterministicStep::text("unused"),
+            DeterministicStep::tool_call("s1", "submit", json!({ "summary": "continued" })),
+        ],
+        0.0,
+    );
+    let (env_resume, _, _) = FakeEnv::new(vec![]);
+    let mut agent_resume = Agent::new(
+        model_resume,
+        Box::new(env_resume),
+        AgentConfig {
+            step_limit: 5,
+            ..Default::default()
+        },
+    );
+    let res_resume = agent_resume
+        .resume(
+            "Hit step limit",
+            Some("please finish now"),
+            saved_msgs,
+            &saved_stats,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_resume.exit_status, ExitStatus::Submitted);
+    assert_eq!(res_resume.result, "continued");
+    assert!(agent_resume
+        .messages
+        .iter()
+        .any(|m| m.role == Role::User && m.content == "please finish now"));
 
     let cfg_cost = AgentConfig {
         step_limit: 10,
@@ -277,11 +307,15 @@ async fn agent_enforces_step_and_cost_limits() {
         ],
         1.5,
     );
-    let (env_cost, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
+    let (env_cost, _, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
     let mut agent_cost = Agent::new(model_cost, Box::new(env_cost), cfg_cost);
     let res_cost = agent_cost.run("Hit cost limit").await.unwrap();
     assert_eq!(res_cost.exit_status, ExitStatus::LimitsExceeded);
     assert!(res_cost.result.contains("Cost limit reached"));
+    assert!(agent_cost
+        .messages
+        .iter()
+        .all(|m| !m.content.contains("Cost limit reached")));
 }
 
 #[tokio::test]
@@ -294,21 +328,11 @@ async fn agent_truncates_long_output() {
     let model = det_steps_model(
         vec![
             DeterministicStep::tool_call("c1", "bash", json!({ "command": "cat big.log" })),
-            DeterministicStep::tool_call(
-                "c2",
-                "bash",
-                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" }),
-            ),
+            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "done" })),
         ],
         0.0,
     );
-    let (env, _) = FakeEnv::new(vec![
-        Ok(ExecOutput::from_combined(long_output, 0)),
-        Ok(ExecOutput::from_combined(
-            "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n",
-            0,
-        )),
-    ]);
+    let (env, _, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined(long_output, 0))]);
 
     let mut agent = Agent::new(model, Box::new(env), cfg);
     let res = agent.run("Read big output").await.unwrap();
@@ -317,56 +341,6 @@ async fn agent_truncates_long_output() {
     assert!(obs.contains("HEAD-"));
     assert!(obs.contains("-TAIL"));
     assert!(obs.contains("[truncated "));
-}
-
-#[test]
-fn submission_ignores_stderr_and_hook_output() {
-    let with_noisy_hook_and_stderr = ExecOutput {
-        stdout: "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nall good\n".to_string(),
-        stderr: "warning: something\n".to_string(),
-        hook_output: "Welcome to devShell!\n".to_string(),
-        env_warning: Some("fallback warning".to_string()),
-        returncode: 0,
-        ..Default::default()
-    };
-    assert_eq!(
-        check_submission(&with_noisy_hook_and_stderr).as_deref(),
-        Some("all good\n")
-    );
-
-    let marker_only_in_stderr = ExecOutput {
-        stdout: "normal output\n".to_string(),
-        stderr: "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n".to_string(),
-        returncode: 0,
-        ..Default::default()
-    };
-    assert!(check_submission(&marker_only_in_stderr).is_none());
-}
-
-#[tokio::test]
-async fn agent_native_tool_calling_bash_and_submit_directly() {
-    let model = det_steps_model(
-        vec![
-            DeterministicStep::tool_call("c1", "bash", json!({ "command": "ls -la" })),
-            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "done summary" })),
-        ],
-        0.05,
-    );
-    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
-
-    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
-    let res = agent.run("Solve with tools").await.unwrap();
-    assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert_eq!(res.result, "done summary");
-    assert_eq!(*commands.lock().unwrap(), vec!["ls -la"]);
-    assert!(agent
-        .messages
-        .iter()
-        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("c1")));
-    assert!(agent
-        .messages
-        .iter()
-        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("c2")));
 }
 
 #[tokio::test]
@@ -378,7 +352,7 @@ async fn agent_rejects_plain_text_and_requires_tool_call() {
         ],
         0.0,
     );
-    let (env, commands) = FakeEnv::new(vec![]);
+    let (env, commands, _) = FakeEnv::new(vec![]);
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Enforce tools").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
@@ -386,87 +360,7 @@ async fn agent_rejects_plain_text_and_requires_tool_call() {
     assert!(commands.lock().unwrap().is_empty());
     assert!(agent.messages[3]
         .content
-        .contains("invoke exactly one tool call"));
-}
-
-#[tokio::test]
-async fn agent_rejects_multiple_tool_calls_with_paired_tool_responses() {
-    let model = det_steps_model(
-        vec![
-            DeterministicStep::tool_calls(
-                "calling two",
-                vec![
-                    ToolCall {
-                        id: "m1".to_string(),
-                        name: "bash".to_string(),
-                        arguments: json!({ "command": "echo 1" }),
-                    },
-                    ToolCall {
-                        id: "m2".to_string(),
-                        name: "bash".to_string(),
-                        arguments: json!({ "command": "echo 2" }),
-                    },
-                ],
-            ),
-            DeterministicStep::tool_call("s1", "submit", json!({ "summary": "ok" })),
-        ],
-        0.0,
-    );
-    let (env, commands) = FakeEnv::new(vec![]);
-    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
-    let res = agent.run("Multiple tool calls").await.unwrap();
-    assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert!(commands.lock().unwrap().is_empty());
-    assert!(agent
-        .messages
-        .iter()
-        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("m1")));
-    assert!(agent
-        .messages
-        .iter()
-        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("m2")));
-}
-
-#[test]
-fn context_folding_folds_old_observations_and_preserves_recent_and_messages() {
-    let long_body = format!(
-        "<returncode>0</returncode>\n<output>\n{}\n</output>",
-        "a".repeat(900)
-    );
-    let messages = vec![
-        Message::text(Role::System, "sys", 0.0),
-        Message::text(Role::User, "task", 1.0),
-        Message::text(Role::Assistant, "step1", 2.0),
-        Message {
-            role: Role::Tool,
-            content: long_body.clone(),
-            timestamp: 3.0,
-            tool_calls: Vec::new(),
-            tool_call_id: Some("c1".to_string()),
-            tool_name: Some("bash".to_string()),
-            extra: Default::default(),
-        },
-        Message::text(Role::Assistant, "step2", 4.0),
-        Message::text(Role::User, long_body.clone(), 5.0),
-        Message::text(Role::Assistant, "step3", 6.0),
-        Message::text(Role::User, long_body.clone(), 7.0),
-    ];
-
-    let folded = build_model_context(&messages, 1, 600, 80);
-    // Original messages untouched.
-    assert_eq!(messages[3].content, long_body);
-    assert_eq!(messages[5].content, long_body);
-    // Older two observations folded; tool metadata preserved.
-    assert!(folded[3].content.starts_with("[folded observation:"));
-    assert!(folded[3].content.contains("rc=0"));
-    assert_eq!(folded[3].tool_call_id.as_deref(), Some("c1"));
-    assert_eq!(folded[3].tool_name.as_deref(), Some("bash"));
-    assert!(folded[5].content.starts_with("[folded observation:"));
-    // Most recent observation preserved verbatim.
-    assert_eq!(folded[7].content, long_body);
-    // System and task preserved verbatim.
-    assert_eq!(folded[0].content, "sys");
-    assert_eq!(folded[1].content, "task");
+        .contains("invoke at least one tool call"));
 }
 
 #[test]
@@ -482,10 +376,22 @@ fn cli_allows_no_interactive_without_yolo_and_rejects_removed_flags() {
     }
 
     assert!(Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--yolo"]).is_err());
-    assert!(
-        Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--sandbox", "bwrap"]).is_err()
-    );
-    assert!(
-        Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--sandbox-no-net"]).is_err()
-    );
+    assert!(Cli::try_parse_from([
+        "mini-nix-agent",
+        "run",
+        "-t",
+        "hi",
+        "--keep-recent-observations",
+        "4"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "mini-nix-agent",
+        "run",
+        "-t",
+        "hi",
+        "--nixpkgs-flake",
+        "nixpkgs"
+    ])
+    .is_err());
 }

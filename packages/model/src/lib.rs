@@ -28,7 +28,6 @@ pub fn create_model(mut config: ModelConfig) -> Result<Box<dyn Model>> {
 
     let provider = config.provider.trim().to_lowercase();
     match provider.as_str() {
-        "deterministic" => Ok(Box::new(DeterministicModel::from_outputs(vec![], 0.0))),
         "openai_compatible" | "openai-compatible" => {
             Ok(Box::new(GenAiModel::new(config, AdapterKind::OpenAI)?))
         }

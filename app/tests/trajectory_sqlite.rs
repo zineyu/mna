@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
-use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
+use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOptions, ExecOutput};
 use mini_nix_agent::hooks::SqliteTrajectorySink;
 use mini_nix_agent::model::{
     DeterministicModel, DeterministicStep, Message, ModelStats, Role, ToolCall,
@@ -45,9 +45,7 @@ impl Environment for StaticEnv {
     async fn execute_streaming(
         &self,
         _command: &str,
-        _cwd: Option<&str>,
-        _timeout: Option<u64>,
-        _on_chunk: Option<OutputChunkCallback>,
+        _opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
         self.responses
             .lock()
@@ -89,9 +87,12 @@ fn sqlite_store_incremental_persist_list_and_load() {
                     id: "tc_1".to_string(),
                     name: "bash".to_string(),
                     arguments: json!({ "command": "cargo test" }),
+                    thought_signatures: Some(vec!["sig_tc".to_string()]),
                 }],
                 tool_call_id: None,
                 tool_name: None,
+                reasoning_content: Some("thinking".to_string()),
+                thought_signatures: vec!["sig_turn".to_string()],
                 extra: Default::default(),
             },
         )
@@ -120,6 +121,15 @@ fn sqlite_store_incremental_persist_list_and_load() {
     let loaded = store.load_session("s-1").unwrap();
     assert_eq!(loaded.messages.len(), 3);
     assert_eq!(loaded.messages[2].tool_calls[0].id, "tc_1");
+    assert_eq!(
+        loaded.messages[2].tool_calls[0].thought_signatures,
+        Some(vec!["sig_tc".to_string()])
+    );
+    assert_eq!(
+        loaded.messages[2].reasoning_content.as_deref(),
+        Some("thinking")
+    );
+    assert_eq!(loaded.messages[2].thought_signatures, vec!["sig_turn"]);
     assert_eq!(loaded.model_stats.cached_tokens, 40);
 
     store
@@ -165,9 +175,12 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
                         id: "orphan_1".to_string(),
                         name: "bash".to_string(),
                         arguments: json!({ "command": "sleep 999" }),
+                        thought_signatures: None,
                     }],
                     tool_call_id: None,
                     tool_name: None,
+                    reasoning_content: None,
+                    thought_signatures: Vec::new(),
                     extra: Default::default(),
                 },
             )
@@ -204,7 +217,7 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
     let mut agent = Agent::with_hooks(model, env, AgentConfig::default(), sink);
 
     let res = agent
-        .resume(&loaded.task, loaded.messages, &loaded.model_stats)
+        .resume(&loaded.task, None, loaded.messages, &loaded.model_stats)
         .await
         .unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);

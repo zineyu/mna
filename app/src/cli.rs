@@ -48,10 +48,7 @@ pub struct NixShellArgs {
     /// Disable merging the project's flake.nix
     #[arg(long)]
     pub no_flake: bool,
-    /// Nixpkgs flake reference used to evaluate and merge shells
-    #[arg(long, default_value = "nixpkgs")]
-    pub nixpkgs_flake: String,
-    /// Enable isolated/pure Nix shell (--ignore-environment)
+    /// Enable isolated/pure Nix shell (env filtering + IN_NIX_SHELL=pure)
     #[arg(long, conflicts_with = "no_pure")]
     pub pure: bool,
     /// Disable isolated/pure Nix shell
@@ -74,7 +71,6 @@ impl NixShellArgs {
             flake: self.flake.clone(),
             devshell: self.devshell.clone(),
             disable_flake: self.no_flake,
-            nixpkgs_flake: self.nixpkgs_flake.clone(),
             pure: self.pure && !self.no_pure,
             timeout: self.timeout,
             env_build_timeout: self.env_build_timeout,
@@ -96,7 +92,7 @@ pub struct RunArgs {
         default_value = "gpt-4o"
     )]
     pub model: String,
-    /// Model provider (genai adapter such as openai, anthropic, gemini, deepseek, ollama, or deterministic; inferred if omitted)
+    /// Model provider (genai adapter such as openai, anthropic, gemini, deepseek, ollama; inferred if omitted)
     #[arg(long, env = "MINI_NIX_AGENT_PROVIDER", default_value = "")]
     pub provider: String,
     /// Custom API base URL
@@ -108,15 +104,15 @@ pub struct RunArgs {
     /// Input token cost per million tokens (USD)
     #[arg(long, default_value_t = 0.0)]
     pub input_cost_per_million: f64,
+    /// Cached input token cost per million tokens (USD; defaults to input cost)
+    #[arg(long)]
+    pub cached_input_cost_per_million: Option<f64>,
     /// Output token cost per million tokens (USD)
     #[arg(long, default_value_t = 0.0)]
     pub output_cost_per_million: f64,
     /// Disable prompt caching hints
     #[arg(long)]
     pub no_prompt_cache: bool,
-    /// Number of most recent observations kept verbatim (0 disables folding)
-    #[arg(long, default_value_t = 6)]
-    pub keep_recent_observations: usize,
     /// Maximum agent steps
     #[arg(long, default_value_t = 30)]
     pub step_limit: usize,
@@ -162,9 +158,6 @@ pub struct ShellInitArgs {
     /// Working directory inside the target git project
     #[arg(long)]
     pub cwd: Option<String>,
-    /// Directory storing per-project dedicated flake.nix files
-    #[arg(long, env = "MINI_NIX_AGENT_DIR")]
-    pub agent_dir: Option<PathBuf>,
     /// Explicit path override for the dedicated agent flake.nix file or directory
     #[arg(long)]
     pub agent_flake: Option<PathBuf>,

@@ -27,6 +27,7 @@ impl DeterministicStep {
                 id: id.into(),
                 name: name.into(),
                 arguments,
+                thought_signatures: None,
             }],
         }
     }
@@ -132,6 +133,8 @@ impl Model for DeterministicModel {
         Ok(ModelResponse {
             content: step.content,
             tool_calls: step.tool_calls,
+            reasoning_content: None,
+            thought_signatures: Vec::new(),
             extra,
         })
     }
