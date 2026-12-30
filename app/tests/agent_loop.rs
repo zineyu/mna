@@ -3,14 +3,18 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mini_nix_agent::agent::{
-    check_submission, ActionPolicy, AgentConfig, DefaultAgent, ExitStatus, NoopEventSink,
-    PolicyDecision,
+    build_model_context, check_submission, ActionMode, ActionPolicy, AgentConfig, DefaultAgent,
+    ExitStatus, NoopEventSink, PolicyDecision,
 };
-use mini_nix_agent::cli::{run_cli, Cli, Commands, NixShellArgs, RunArgs};
+use mini_nix_agent::cli::{
+    run_cli, ActionModeArg, Cli, Commands, NixShellArgs, RunArgs, SandboxArg,
+};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
-use mini_nix_agent::model::{DeterministicModel, DeterministicModelConfig};
+use mini_nix_agent::model::{
+    DeterministicModel, DeterministicModelConfig, DeterministicStep, Message, ToolCall,
+};
 use mini_nix_agent::trajectory::save_trajectory;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const FAKE_AGENT_FLAKE: &str = "/tmp/mini-nix-agent/projects/demo-12345678/flake.nix";
@@ -59,6 +63,7 @@ impl Environment for FakeEnv {
             project_flake_uri: "git+file:///workspace".to_string(),
             devshell_attr: "default".to_string(),
             nix_pure: false,
+            sandbox: "none".to_string(),
             env_type: "nix".to_string(),
             system: "Linux".to_string(),
             release: "6.x".to_string(),
@@ -71,8 +76,13 @@ fn det_model(outputs: Vec<&str>, cost_per_call: f64) -> Box<DeterministicModel> 
     Box::new(DeterministicModel::new(DeterministicModelConfig {
         model_name: "deterministic".to_string(),
         outputs: outputs.into_iter().map(ToString::to_string).collect(),
+        steps: Vec::new(),
         cost_per_call,
     }))
+}
+
+fn det_steps_model(steps: Vec<DeterministicStep>, cost_per_call: f64) -> Box<DeterministicModel> {
+    Box::new(DeterministicModel::from_steps(steps, cost_per_call))
 }
 
 #[tokio::test]
@@ -331,7 +341,6 @@ async fn agent_policy_skip_side_command_and_confirm_exit() {
         0.0,
     );
     let (env, commands) = FakeEnv::new(vec![
-        // Side command runs out-of-band before approving the submit command.
         Ok(ExecOutput::from_combined("side ok\n", 0)),
         Ok(ExecOutput::from_combined(
             "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\ndraft\n",
@@ -382,9 +391,192 @@ async fn agent_policy_skip_side_command_and_confirm_exit() {
 }
 
 #[tokio::test]
+async fn agent_native_tool_calling_bash_and_submit_with_confirm_followup() {
+    let model = det_steps_model(
+        vec![
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "ls -la" })),
+            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "draft summary" })),
+            DeterministicStep::tool_call("c3", "bash", json!({ "command": "cargo test" })),
+            DeterministicStep::tool_call("c4", "submit", json!({ "summary": "verified summary" })),
+        ],
+        0.05,
+    );
+    let (env, commands) = FakeEnv::new(vec![
+        Ok(ExecOutput::from_combined("README.md\n", 0)),
+        Ok(ExecOutput::from_combined("test result: ok.\n", 0)),
+    ]);
+    let policy = ScriptedPolicy {
+        reviews: VecDeque::new(),
+        confirm_replies: VecDeque::from([Some("Run tests before finishing".to_string()), None]),
+    };
+
+    let mut agent = DefaultAgent::with_hooks(
+        model,
+        Box::new(env),
+        AgentConfig {
+            action_mode: ActionMode::Tools,
+            ..Default::default()
+        },
+        Box::new(policy),
+        Arc::new(NoopEventSink),
+    );
+    let res = agent.run("Solve with tools").await.unwrap();
+    assert_eq!(res.exit_status, ExitStatus::Submitted);
+    assert_eq!(res.result, "verified summary");
+    assert_eq!(*commands.lock().unwrap(), vec!["ls -la", "cargo test"]);
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c1")));
+    assert!(agent.messages.iter().any(|m| m.role == "tool"
+        && m.tool_call_id.as_deref() == Some("c2")
+        && m.content.contains("Run tests")));
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c4")));
+}
+
+#[tokio::test]
+async fn agent_auto_mode_falls_back_to_text_blocks_and_tools_mode_enforces_tools() {
+    // Auto mode falls back to ```bash``` when model returns plain text.
+    let model_auto = det_model(
+        vec!["```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo fallback_ok\n```"],
+        0.0,
+    );
+    let (env_auto, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined(
+        "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nfallback_ok\n",
+        0,
+    ))]);
+    let mut agent_auto = DefaultAgent::new(
+        model_auto,
+        Box::new(env_auto),
+        AgentConfig {
+            action_mode: ActionMode::Auto,
+            ..Default::default()
+        },
+    );
+    let res_auto = agent_auto.run("Auto fallback").await.unwrap();
+    assert_eq!(res_auto.exit_status, ExitStatus::Submitted);
+    assert!(res_auto.result.contains("fallback_ok"));
+
+    // Tools mode rejects plain text ```bash``` and requires a tool call.
+    let model_tools = det_steps_model(
+        vec![
+            DeterministicStep::text("```bash\necho ignored\n```"),
+            DeterministicStep::tool_call("t1", "submit", json!({ "summary": "used tool" })),
+        ],
+        0.0,
+    );
+    let (env_tools, commands_tools) = FakeEnv::new(vec![]);
+    let mut agent_tools = DefaultAgent::new(
+        model_tools,
+        Box::new(env_tools),
+        AgentConfig {
+            action_mode: ActionMode::Tools,
+            ..Default::default()
+        },
+    );
+    let res_tools = agent_tools.run("Enforce tools").await.unwrap();
+    assert_eq!(res_tools.exit_status, ExitStatus::Submitted);
+    assert_eq!(res_tools.result, "used tool");
+    assert!(commands_tools.lock().unwrap().is_empty());
+    assert!(agent_tools.messages[3]
+        .content
+        .contains("invoke exactly one tool call"));
+}
+
+#[tokio::test]
+async fn agent_rejects_multiple_tool_calls_with_paired_tool_responses() {
+    let model = det_steps_model(
+        vec![
+            DeterministicStep::tool_calls(
+                "calling two",
+                vec![
+                    ToolCall {
+                        id: "m1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: json!({ "command": "echo 1" }),
+                    },
+                    ToolCall {
+                        id: "m2".to_string(),
+                        name: "bash".to_string(),
+                        arguments: json!({ "command": "echo 2" }),
+                    },
+                ],
+            ),
+            DeterministicStep::tool_call("s1", "submit", json!({ "summary": "ok" })),
+        ],
+        0.0,
+    );
+    let (env, commands) = FakeEnv::new(vec![]);
+    let mut agent = DefaultAgent::new(
+        model,
+        Box::new(env),
+        AgentConfig {
+            action_mode: ActionMode::Tools,
+            ..Default::default()
+        },
+    );
+    let res = agent.run("Multiple tool calls").await.unwrap();
+    assert_eq!(res.exit_status, ExitStatus::Submitted);
+    assert!(commands.lock().unwrap().is_empty());
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("m1")));
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("m2")));
+}
+
+#[test]
+fn context_folding_folds_old_observations_and_preserves_recent_and_messages() {
+    let long_body = format!(
+        "<returncode>0</returncode>\n<output>\n{}\n</output>",
+        "a".repeat(900)
+    );
+    let messages = vec![
+        Message::text("system", "sys", 0.0),
+        Message::text("user", "task", 1.0),
+        Message::text("assistant", "step1", 2.0),
+        Message {
+            role: "tool".to_string(),
+            content: long_body.clone(),
+            timestamp: 3.0,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c1".to_string()),
+            tool_name: Some("bash".to_string()),
+            extra: Default::default(),
+        },
+        Message::text("assistant", "step2", 4.0),
+        Message::text("user", long_body.clone(), 5.0),
+        Message::text("assistant", "step3", 6.0),
+        Message::text("user", long_body.clone(), 7.0),
+    ];
+
+    let folded = build_model_context(&messages, 1, 600, 80);
+    // Original messages untouched.
+    assert_eq!(messages[3].content, long_body);
+    assert_eq!(messages[5].content, long_body);
+    // Older two observations folded; tool metadata preserved.
+    assert!(folded[3].content.starts_with("[folded observation:"));
+    assert!(folded[3].content.contains("rc=0"));
+    assert_eq!(folded[3].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(folded[3].tool_name.as_deref(), Some("bash"));
+    assert!(folded[5].content.starts_with("[folded observation:"));
+    // Most recent observation preserved verbatim.
+    assert_eq!(folded[7].content, long_body);
+    // System and task preserved verbatim.
+    assert_eq!(folded[0].content, "sys");
+    assert_eq!(folded[1].content, "task");
+}
+
+#[tokio::test]
 async fn cli_no_interactive_requires_yolo() {
     let cli = Cli {
-        command: Commands::Run(RunArgs {
+        command: Commands::Run(Box::new(RunArgs {
             task: Some("hi".to_string()),
             model: "gpt-4o".to_string(),
             provider: "deterministic".to_string(),
@@ -392,11 +584,17 @@ async fn cli_no_interactive_requires_yolo() {
             api_key_env: None,
             input_cost_per_million: 0.0,
             output_cost_per_million: 0.0,
+            action_mode: ActionModeArg::Auto,
+            no_prompt_cache: false,
+            keep_recent_observations: 6,
             step_limit: 5,
             cost_limit: 1.0,
             yolo: false,
             human: false,
             no_interactive: true,
+            db: None,
+            no_db: true,
+            resume: None,
             output: None,
             nix: NixShellArgs {
                 cwd: None,
@@ -408,10 +606,12 @@ async fn cli_no_interactive_requires_yolo() {
                 nixpkgs_flake: "nixpkgs".to_string(),
                 pure: false,
                 no_pure: false,
+                sandbox: SandboxArg::None,
+                sandbox_no_net: false,
                 timeout: 60,
                 env_build_timeout: 300,
             },
-        }),
+        })),
     };
     let err = run_cli(cli).await.unwrap_err();
     assert!(err.to_string().contains("--no-interactive requires --yolo"));

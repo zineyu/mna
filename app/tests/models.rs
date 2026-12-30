@@ -2,8 +2,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use mini_nix_agent::model::{create_model, Message, ModelConfig};
-use serde_json::Value;
+use mini_nix_agent::model::{create_model, Message, ModelConfig, ToolCall, ToolDefinition};
+use serde_json::{json, Value};
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     let mut buf = Vec::new();
@@ -93,20 +93,13 @@ async fn openai_compatible_model_and_retry() {
     .unwrap();
 
     let res = model
-        .query(&[
-            Message {
-                role: "system".to_string(),
-                content: "sys".to_string(),
-                timestamp: 1.0,
-                extra: Default::default(),
-            },
-            Message {
-                role: "user".to_string(),
-                content: "hello".to_string(),
-                timestamp: 2.0,
-                extra: Default::default(),
-            },
-        ])
+        .query(
+            &[
+                Message::text("system", "sys", 1.0),
+                Message::text("user", "hello", 2.0),
+            ],
+            &[],
+        )
         .await
         .unwrap();
 
@@ -126,6 +119,7 @@ async fn openai_compatible_model_and_retry() {
     );
 
     assert_eq!(res.content, "```bash\necho hi\n```");
+    assert!(res.tool_calls.is_empty());
     let stats = model.stats();
     assert_eq!(stats.n_calls, 1);
     assert_eq!(stats.prompt_tokens, 1000);
@@ -153,20 +147,13 @@ async fn anthropic_model_parsing_and_system_split() {
     .unwrap();
 
     let res = model
-        .query(&[
-            Message {
-                role: "system".to_string(),
-                content: "sys prompt".to_string(),
-                timestamp: 1.0,
-                extra: Default::default(),
-            },
-            Message {
-                role: "user".to_string(),
-                content: "do task".to_string(),
-                timestamp: 2.0,
-                extra: Default::default(),
-            },
-        ])
+        .query(
+            &[
+                Message::text("system", "sys prompt", 1.0),
+                Message::text("user", "do task", 2.0),
+            ],
+            &[],
+        )
         .await
         .unwrap();
 
@@ -191,6 +178,174 @@ async fn anthropic_model_parsing_and_system_split() {
 }
 
 #[tokio::test]
+async fn openai_tool_calling_round_trip() {
+    let (base_url, handle) = spawn_mock_server(vec![(
+        200,
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"ls -la\"}"
+                        }
+                    }]
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "prompt_tokens_details": { "cached_tokens": 80 }
+            }
+        })
+        .to_string(),
+    )]);
+
+    let mut model = create_model(ModelConfig {
+        provider: "openai".to_string(),
+        model_name: "gpt-4o".to_string(),
+        base_url: Some(format!("{base_url}/v1")),
+        api_key: Some("k".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let tools = vec![ToolDefinition {
+        name: "bash".to_string(),
+        description: "Run bash".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }),
+    }];
+    let messages = vec![
+        Message::text("user", "list files", 1.0),
+        Message {
+            role: "assistant".to_string(),
+            content: String::new(),
+            timestamp: 2.0,
+            tool_calls: vec![ToolCall {
+                id: "prev_1".to_string(),
+                name: "bash".to_string(),
+                arguments: json!({ "command": "pwd" }),
+            }],
+            tool_call_id: None,
+            tool_name: None,
+            extra: Default::default(),
+        },
+        Message {
+            role: "tool".to_string(),
+            content: "/workspace\n".to_string(),
+            timestamp: 3.0,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("prev_1".to_string()),
+            tool_name: Some("bash".to_string()),
+            extra: Default::default(),
+        },
+    ];
+
+    let resp = model.query(&messages, &tools).await.unwrap();
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "call_123");
+    assert_eq!(resp.tool_calls[0].name, "bash");
+    assert_eq!(resp.tool_calls[0].arguments["command"], "ls -la");
+    assert_eq!(model.stats().cached_tokens, 80);
+
+    let req = handle.join().unwrap();
+    let body: Value = serde_json::from_str(req[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["tools"].as_array().unwrap().len() == 1);
+    assert_eq!(body["tools"][0]["function"]["name"], "bash");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "prev_1");
+    assert_eq!(body["messages"][2]["role"], "tool");
+    assert_eq!(body["messages"][2]["tool_call_id"], "prev_1");
+}
+
+#[tokio::test]
+async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens() {
+    let (base_url, handle) = spawn_mock_server(vec![(
+        200,
+        json!({
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01",
+                    "name": "submit",
+                    "input": { "summary": "all done" }
+                }
+            ],
+            "usage": {
+                "input_tokens": 500,
+                "output_tokens": 40,
+                "cache_read_input_tokens": 400
+            }
+        })
+        .to_string(),
+    )]);
+
+    let mut model = create_model(ModelConfig {
+        provider: "anthropic".to_string(),
+        model_name: "claude-sonnet-4-20250514".to_string(),
+        base_url: Some(base_url),
+        api_key: Some("k".to_string()),
+        prompt_caching: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let tools = vec![ToolDefinition {
+        name: "submit".to_string(),
+        description: "Submit task".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } },
+            "required": ["summary"]
+        }),
+    }];
+    let resp = model
+        .query(
+            &[
+                Message::text("system", "stable system prompt", 1.0),
+                Message::text("user", "finish it", 2.0),
+            ],
+            &tools,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "toolu_01");
+    assert_eq!(resp.tool_calls[0].name, "submit");
+    assert_eq!(resp.tool_calls[0].arguments["summary"], "all done");
+
+    let req = handle.join().unwrap();
+    let body: Value = serde_json::from_str(req[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        body["tools"][0].get("cache_control"),
+        Some(&json!({"type": "ephemeral"})),
+        "last tool should have cache_control breakpoint: {body}"
+    );
+    let system_arr = body["system"]
+        .as_array()
+        .expect("system should be array when cache_control is applied");
+    assert_eq!(
+        system_arr.last().and_then(|p| p.get("cache_control")),
+        Some(&json!({"type": "ephemeral"})),
+        "system block should have cache_control breakpoint: {body}"
+    );
+    assert_eq!(
+        body["messages"][0]["content"][0].get("cache_control"),
+        Some(&json!({"type": "ephemeral"})),
+        "last message should have cache_control breakpoint: {body}"
+    );
+    assert_eq!(model.stats().cached_tokens, 400);
+}
+
+#[tokio::test]
 async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
     let (openai_url, openai_handle) = spawn_mock_server(vec![(
         200,
@@ -206,12 +361,7 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
     })
     .unwrap();
     openai
-        .query(&[Message {
-            role: "user".to_string(),
-            content: "hi".to_string(),
-            timestamp: 1.0,
-            extra: Default::default(),
-        }])
+        .query(&[Message::text("user", "hi", 1.0)], &[])
         .await
         .unwrap();
     let openai_req = openai_handle.join().unwrap();
@@ -235,14 +385,9 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
         ..Default::default()
     })
     .unwrap();
-    ant.query(&[Message {
-        role: "user".to_string(),
-        content: "hi".to_string(),
-        timestamp: 1.0,
-        extra: Default::default(),
-    }])
-    .await
-    .unwrap();
+    ant.query(&[Message::text("user", "hi", 1.0)], &[])
+        .await
+        .unwrap();
     let ant_req = ant_handle.join().unwrap();
     assert!(
         ant_req[0].starts_with("POST /v1/messages HTTP/1.1"),

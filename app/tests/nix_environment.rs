@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use mini_nix_agent::agent::check_submission;
 use mini_nix_agent::env::{
-    ensure_project_flake_file, percent_encode_uri_path, project_flake_path, run_process_group,
-    Environment, ExecError, NixEnvironment, NixEnvironmentConfig, DEFAULT_FLAKE_NIX,
+    build_flake_shell_expr, ensure_project_flake_file, generate_seatbelt_profile, merge_dev_envs,
+    percent_encode_uri_path, project_flake_path, render_dev_env_script, resolve_sandbox,
+    run_process_group, BwrapSandbox, DevEnvJson, DevEnvVar, Environment, ExecError, NixEnvironment,
+    NixEnvironmentConfig, ProcessSandbox, SandboxMode, SandboxSpec, DEFAULT_FLAKE_NIX,
 };
 use tempfile::TempDir;
 
@@ -153,7 +155,7 @@ fn project_flake_uri_resolution_tracked_untracked_and_disabled() {
 }
 
 #[test]
-fn prepare_materialize_command_uses_print_dev_env_and_scrubs_secrets() {
+fn prepare_json_command_uses_print_dev_env_json_and_scrubs_secrets() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
     let mut host_env = BTreeMap::new();
@@ -170,15 +172,15 @@ fn prepare_materialize_command_uses_print_dev_env_and_scrubs_secrets() {
         ..Default::default()
     });
     let resolved = env.ensure_and_resolve(None).unwrap();
-    let prepared = env.prepare_materialize_command(&resolved, &host_env);
+    let expr = build_flake_shell_expr(&resolved.agent_flake_uri, None, None);
+    let prepared = env.prepare_json_command(&expr, &host_env);
 
-    assert_eq!(&prepared.argv[..3], &["nix", "print-dev-env", "--impure"]);
+    assert_eq!(
+        &prepared.argv[..4],
+        &["nix", "print-dev-env", "--json", "--impure"]
+    );
     assert!(prepared.argv.iter().any(|t| t == "--expr"));
-    assert!(prepared.resolved.agent_flake_nix.is_file());
-    assert!(prepared
-        .merge_expr
-        .contains("agentFlake = builtins.getFlake \"path:"));
-    assert!(prepared.merge_expr.contains("projectFlakeUri = null;"));
+    assert!(prepared.expr.contains("builtins.getFlake \"path:"));
     assert!(!prepared.env.contains_key("OPENAI_API_KEY"));
     assert!(!prepared.env.contains_key("ANTHROPIC_API_KEY"));
     assert!(!prepared.env.contains_key("MY_TOKEN"));
@@ -186,6 +188,230 @@ fn prepare_materialize_command_uses_print_dev_env_and_scrubs_secrets() {
         prepared.env.get("HOME").map(String::as_str),
         Some("/tmp/fake-home")
     );
+}
+
+#[test]
+fn dev_env_json_merge_handles_paths_hooks_flags_toolchain_and_overrides() {
+    let mut proj = DevEnvJson::default();
+    proj.variables.insert(
+        "PATH".into(),
+        DevEnvVar::Exported {
+            value: "/proj/bin:/shared/bin".into(),
+        },
+    );
+    proj.variables.insert(
+        "NIX_CFLAGS_COMPILE".into(),
+        DevEnvVar::Exported {
+            value: "-I/proj".into(),
+        },
+    );
+    proj.variables.insert(
+        "shellHook".into(),
+        DevEnvVar::Exported {
+            value: "export P_HOOK=1".into(),
+        },
+    );
+    proj.variables.insert(
+        "CC".into(),
+        DevEnvVar::Exported {
+            value: "proj-cc".into(),
+        },
+    );
+    proj.variables.insert(
+        "SHARED".into(),
+        DevEnvVar::Exported {
+            value: "from_proj".into(),
+        },
+    );
+    proj.variables.insert(
+        "PROJ_ONLY".into(),
+        DevEnvVar::Exported {
+            value: "yes".into(),
+        },
+    );
+    proj.variables.insert(
+        "NIX_BUILD_TOP".into(),
+        DevEnvVar::Exported {
+            value: "/old-tmp".into(),
+        },
+    );
+
+    let mut agent = DevEnvJson::default();
+    agent.variables.insert(
+        "PATH".into(),
+        DevEnvVar::Exported {
+            value: "/shared/bin:/agent/bin".into(),
+        },
+    );
+    agent.variables.insert(
+        "NIX_CFLAGS_COMPILE".into(),
+        DevEnvVar::Exported {
+            value: "-I/agent".into(),
+        },
+    );
+    agent.variables.insert(
+        "shellHook".into(),
+        DevEnvVar::Exported {
+            value: "export A_HOOK=1".into(),
+        },
+    );
+    agent.variables.insert(
+        "CC".into(),
+        DevEnvVar::Exported {
+            value: "agent-cc".into(),
+        },
+    );
+    agent.variables.insert(
+        "SHARED".into(),
+        DevEnvVar::Exported {
+            value: "from_agent".into(),
+        },
+    );
+    agent.variables.insert(
+        "AGENT_ONLY".into(),
+        DevEnvVar::Exported {
+            value: "yes".into(),
+        },
+    );
+
+    let merged = merge_dev_envs(Some(&proj), &agent);
+    assert_eq!(
+        merged
+            .variables
+            .get("PATH")
+            .and_then(DevEnvVar::as_str_value),
+        Some("/proj/bin:/shared/bin:/agent/bin")
+    );
+    assert_eq!(
+        merged
+            .variables
+            .get("NIX_CFLAGS_COMPILE")
+            .and_then(DevEnvVar::as_str_value),
+        Some("-I/proj -I/agent")
+    );
+    assert_eq!(
+        merged
+            .variables
+            .get("shellHook")
+            .and_then(DevEnvVar::as_str_value),
+        Some("export P_HOOK=1\nexport A_HOOK=1")
+    );
+    // Toolchain identity prefers project.
+    assert_eq!(
+        merged.variables.get("CC").and_then(DevEnvVar::as_str_value),
+        Some("proj-cc")
+    );
+    // Regular env prefers agent override.
+    assert_eq!(
+        merged
+            .variables
+            .get("SHARED")
+            .and_then(DevEnvVar::as_str_value),
+        Some("from_agent")
+    );
+    assert!(merged.variables.contains_key("PROJ_ONLY"));
+    assert!(merged.variables.contains_key("AGENT_ONLY"));
+    assert!(!merged.variables.contains_key("NIX_BUILD_TOP"));
+}
+
+#[test]
+fn render_dev_env_script_escapes_values_arrays_functions_and_skips_readonly() {
+    let mut env = DevEnvJson::default();
+    env.variables.insert(
+        "QUOTED".into(),
+        DevEnvVar::Exported {
+            value: "it's ok".into(),
+        },
+    );
+    env.variables.insert(
+        "ARR".into(),
+        DevEnvVar::Array {
+            value: vec!["a".into(), "b'c".into()],
+        },
+    );
+    env.variables.insert(
+        "UID".into(),
+        DevEnvVar::Var {
+            value: "1000".into(),
+        },
+    );
+    env.bash_functions
+        .insert("my_helper".into(), "echo hi".into());
+
+    let script = render_dev_env_script(&env);
+    assert!(script.contains("QUOTED='it'\\''s ok'"));
+    assert!(script.contains("export QUOTED"));
+    assert!(script.contains("declare -a ARR=('a' 'b'\\''c')"));
+    assert!(script.contains("my_helper ()\n{\necho hi\n}"));
+    assert!(!script.contains("UID='1000'"));
+    assert!(script.contains("eval \"${shellHook:-}\""));
+}
+
+#[test]
+fn bwrap_sandbox_builds_expected_args_and_excludes_home() {
+    let proj = TempDir::new().unwrap();
+    let rw = TempDir::new().unwrap();
+    let ro = TempDir::new().unwrap();
+    let spec = SandboxSpec {
+        project_root: proj.path().to_path_buf(),
+        exec_cwd: proj.path().to_path_buf(),
+        rw_paths: vec![rw.path().to_path_buf()],
+        ro_paths: vec![ro.path().to_path_buf()],
+        allow_network: false,
+    };
+    let sandbox = BwrapSandbox::new(PathBuf::from("/usr/bin/bwrap"));
+    let wrapped = sandbox
+        .wrap_command(
+            &["bash".to_string(), "-c".to_string(), "ls".to_string()],
+            &spec,
+        )
+        .unwrap();
+
+    assert_eq!(wrapped[0], "/usr/bin/bwrap");
+    assert!(wrapped.contains(&"--unshare-net".to_string()));
+    assert!(wrapped.contains(&"--tmpfs".to_string()));
+    assert!(wrapped.contains(&proj.path().to_string_lossy().into_owned()));
+    assert!(wrapped.contains(&rw.path().to_string_lossy().into_owned()));
+    assert!(wrapped.contains(&ro.path().to_string_lossy().into_owned()));
+    if let Ok(home) = std::env::var("HOME") {
+        assert!(!wrapped.contains(&home), "HOME must not be bind-mounted");
+    }
+}
+
+#[test]
+fn seatbelt_sandbox_generates_profile_with_rw_ro_and_network_toggle() {
+    let spec_no_net = SandboxSpec {
+        project_root: PathBuf::from("/workspace/proj"),
+        exec_cwd: PathBuf::from("/workspace/proj"),
+        rw_paths: vec![PathBuf::from("/agent/dir")],
+        ro_paths: vec![PathBuf::from("/cache/dir")],
+        allow_network: false,
+    };
+    let p_no_net = generate_seatbelt_profile(&spec_no_net);
+    assert!(p_no_net.contains("(deny default)"));
+    assert!(p_no_net.contains("(allow file-read* file-write* (subpath \"/workspace/proj\"))"));
+    assert!(p_no_net.contains("(allow file-read* file-write* (subpath \"/agent/dir\"))"));
+    assert!(p_no_net.contains("(allow file-read* (subpath \"/cache/dir\"))"));
+    assert!(!p_no_net.contains("(allow network*)"));
+
+    let mut spec_net = spec_no_net;
+    spec_net.allow_network = true;
+    let p_net = generate_seatbelt_profile(&spec_net);
+    assert!(p_net.contains("(allow network*)"));
+}
+
+#[test]
+fn resolve_sandbox_auto_degrades_and_explicit_missing_errors() {
+    let none = resolve_sandbox(SandboxMode::None).unwrap();
+    assert_eq!(none.name(), "none");
+    let auto = resolve_sandbox(SandboxMode::Auto).unwrap();
+    assert!(matches!(auto.name(), "none" | "bwrap" | "sandbox-exec"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let res = resolve_sandbox(SandboxMode::SandboxExec);
+        assert!(res.is_err());
+    }
 }
 
 #[test]
@@ -483,6 +709,70 @@ async fn live_materialized_env_caches_across_commands_and_isolates_hook_output()
         .unwrap();
     assert_eq!(env.materialize_count().await, 1);
     assert_eq!(check_submission(&second).as_deref(), Some("done\n"));
+}
+
+#[tokio::test]
+#[ignore = "requires live nix daemon"]
+async fn live_json_merge_caches_project_shell_independently_on_agent_edit() {
+    let agent_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = std::fs::canonicalize(repo_tmp.path()).unwrap();
+
+    let project_flake = r#"{
+  inputs.nixpkgs.url = "nixpkgs";
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+    in {
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShellNoCC {
+          packages = [ pkgs.hello ];
+          env = {
+            NOCC_PROJ = "ok";
+          };
+        };
+      });
+    };
+}
+"#;
+    git_init_and_commit(&repo, &[("flake.nix", project_flake)]);
+
+    let env = NixEnvironment::new(NixEnvironmentConfig {
+        cwd: repo.display().to_string(),
+        agent_dir: Some(agent_tmp.path().to_path_buf()),
+        ..Default::default()
+    });
+    let resolved = env.ensure_and_resolve(None).unwrap();
+
+    let out1 = env
+        .execute("echo $NOCC_PROJ $(command -v hello)", None, None)
+        .await
+        .unwrap();
+    assert_eq!(out1.returncode, 0, "output: {}", out1.combined_output());
+    assert!(out1.stdout.contains("ok"));
+    assert!(out1.stdout.contains("/bin/hello"));
+    assert_eq!(env.project_materialize_count().await, 1);
+    assert_eq!(env.agent_materialize_count().await, 1);
+
+    // Edit only the agent flake.nix -> project shell must NOT be re-evaluated.
+    let updated = std::fs::read_to_string(&resolved.agent_flake_nix)
+        .unwrap()
+        .replacen(
+            "PAGER = \"cat\";",
+            "PAGER = \"cat\";\n            AGENT_V2 = \"fresh\";",
+            1,
+        );
+    std::fs::write(&resolved.agent_flake_nix, updated).unwrap();
+
+    let out2 = env
+        .execute("echo $NOCC_PROJ $AGENT_V2", None, None)
+        .await
+        .unwrap();
+    assert_eq!(out2.returncode, 0, "output: {}", out2.combined_output());
+    assert!(out2.stdout.contains("ok fresh"));
+    assert_eq!(env.project_materialize_count().await, 1);
+    assert_eq!(env.agent_materialize_count().await, 2);
 }
 
 #[tokio::test]

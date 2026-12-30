@@ -1,3 +1,4 @@
+pub mod context;
 pub mod policy;
 pub mod prompts;
 
@@ -12,9 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use mini_nix_agent_env::{Environment, ExecError, ExecOutput, OutputChunkCallback};
-use mini_nix_agent_model::{Message, Model};
+use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, ToolCall, ToolDefinition};
 
-pub use policy::{ActionPolicy, AgentEvent, EventSink, NoopEventSink, PolicyDecision, YoloPolicy};
+pub use context::build_model_context;
+pub use policy::{
+    ActionPolicy, AgentEvent, CompositeEventSink, EventSink, NoopEventSink, PolicyDecision,
+    YoloPolicy,
+};
 
 pub const SUBMISSION_MARKER: &str = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT";
 
@@ -38,6 +43,18 @@ fn default_confirm_exit() -> bool {
     true
 }
 
+fn default_keep_recent_observations() -> usize {
+    6
+}
+
+fn default_fold_min_chars() -> usize {
+    600
+}
+
+fn default_fold_preview_chars() -> usize {
+    200
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentMode {
@@ -45,6 +62,48 @@ pub enum AgentMode {
     Confirm,
     Yolo,
     Human,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionMode {
+    #[default]
+    Auto,
+    Tools,
+    Text,
+}
+
+pub fn builtin_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "bash".to_string(),
+            description: "Execute a single non-interactive bash command inside the merged Nix flake shell environment.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to execute."
+                    }
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolDefinition {
+            name: "submit".to_string(),
+            description: "Finish the task once all changes are complete and verified, returning a concise summary.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise summary of changes made and verification performed."
+                    }
+                },
+                "required": ["summary"]
+            }),
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +122,8 @@ pub struct AgentConfig {
     pub env_error_template: String,
     #[serde(default = "default_action_regex")]
     pub action_regex: String,
+    #[serde(default)]
+    pub action_mode: ActionMode,
     #[serde(default = "default_step_limit")]
     pub step_limit: usize,
     #[serde(default = "default_cost_limit")]
@@ -71,6 +132,12 @@ pub struct AgentConfig {
     pub wall_time_limit_seconds: f64,
     #[serde(default = "default_max_output_chars")]
     pub max_output_chars: usize,
+    #[serde(default = "default_keep_recent_observations")]
+    pub keep_recent_observations: usize,
+    #[serde(default = "default_fold_min_chars")]
+    pub fold_min_chars: usize,
+    #[serde(default = "default_fold_preview_chars")]
+    pub fold_preview_chars: usize,
     #[serde(default)]
     pub mode: AgentMode,
     #[serde(default = "default_confirm_exit")]
@@ -87,10 +154,14 @@ impl Default for AgentConfig {
             timeout_template: prompts::DEFAULT_TIMEOUT_TEMPLATE.to_string(),
             env_error_template: prompts::DEFAULT_ENV_ERROR_TEMPLATE.to_string(),
             action_regex: default_action_regex(),
+            action_mode: ActionMode::Auto,
             step_limit: default_step_limit(),
             cost_limit: default_cost_limit(),
             wall_time_limit_seconds: 0.0,
             max_output_chars: default_max_output_chars(),
+            keep_recent_observations: default_keep_recent_observations(),
+            fold_min_chars: default_fold_min_chars(),
+            fold_preview_chars: default_fold_preview_chars(),
             mode: AgentMode::Confirm,
             confirm_exit: default_confirm_exit(),
         }
@@ -245,13 +316,74 @@ impl DefaultAgent {
             .context("failed to render prompt template")
     }
 
+    fn push_message(&mut self, msg: Message) {
+        let seq = self.messages.len();
+        self.messages.push(msg);
+        self.sink.on_event(AgentEvent::MessageRecorded {
+            seq,
+            message: &self.messages[seq],
+        });
+    }
+
     pub fn add_message(&mut self, role: &str, content: String, extra: Map<String, Value>) {
-        self.messages.push(Message {
+        self.push_message(Message {
             role: role.to_string(),
             content,
             timestamp: now_timestamp(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
             extra,
         });
+    }
+
+    fn add_assistant_message(
+        &mut self,
+        content: String,
+        tool_calls: Vec<ToolCall>,
+        extra: Map<String, Value>,
+    ) {
+        self.push_message(Message {
+            role: "assistant".to_string(),
+            content,
+            timestamp: now_timestamp(),
+            tool_calls,
+            tool_call_id: None,
+            tool_name: None,
+            extra,
+        });
+    }
+
+    fn add_tool_message(&mut self, call_id: &str, tool_name: &str, content: String) {
+        self.push_message(Message {
+            role: "tool".to_string(),
+            content,
+            timestamp: now_timestamp(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.to_string()),
+            tool_name: Some(tool_name.to_string()),
+            extra: Map::new(),
+        });
+    }
+
+    fn effective_system_template(&self) -> &str {
+        if self.config.action_mode != ActionMode::Text
+            && self.config.system_template == prompts::DEFAULT_SYSTEM_TEMPLATE
+        {
+            prompts::DEFAULT_TOOL_SYSTEM_TEMPLATE
+        } else {
+            &self.config.system_template
+        }
+    }
+
+    fn effective_instance_template(&self) -> &str {
+        if self.config.action_mode != ActionMode::Text
+            && self.config.instance_template == prompts::DEFAULT_INSTANCE_TEMPLATE
+        {
+            prompts::DEFAULT_TOOL_INSTANCE_TEMPLATE
+        } else {
+            &self.config.instance_template
+        }
     }
 
     pub fn init_run(&mut self, task: &str) -> Result<()> {
@@ -259,9 +391,11 @@ impl DefaultAgent {
         self.messages.clear();
         self.start_time = Some(Instant::now());
 
-        let system_msg = self.render_template(&self.config.system_template, Map::new())?;
+        let sys_tpl = self.effective_system_template().to_string();
+        let system_msg = self.render_template(&sys_tpl, Map::new())?;
         self.add_message("system", system_msg, Map::new());
-        let instance_msg = self.render_template(&self.config.instance_template, Map::new())?;
+        let inst_tpl = self.effective_instance_template().to_string();
+        let instance_msg = self.render_template(&inst_tpl, Map::new())?;
         self.add_message("user", instance_msg, Map::new());
         Ok(())
     }
@@ -395,7 +529,7 @@ impl DefaultAgent {
         Ok(output)
     }
 
-    pub fn record_observation(&mut self, output: &ExecOutput) -> Result<()> {
+    fn format_observation(&self, output: &ExecOutput) -> Result<String> {
         let combined = output.combined_output();
         let body = truncate_output(&combined, self.config.max_output_chars);
         let formatted = if let Some(warn) = &output.env_warning {
@@ -412,22 +546,43 @@ impl DefaultAgent {
                 "output": formatted,
             }),
         );
-        let obs = self.render_template(&self.config.action_observation_template, extra)?;
+        self.render_template(&self.config.action_observation_template, extra)
+    }
+
+    pub fn record_observation(&mut self, output: &ExecOutput) -> Result<()> {
+        let obs = self.format_observation(output)?;
         self.add_message("user", obs, Map::new());
         Ok(())
     }
 
-    pub async fn query_model(&mut self) -> Result<String, StepError> {
+    pub async fn query_model(&mut self) -> Result<ModelResponse, StepError> {
         if let Err((status, msg)) = self.check_limits() {
             return Err(StepError::Terminating(status, msg));
         }
+        let context = build_model_context(
+            &self.messages,
+            self.config.keep_recent_observations,
+            self.config.fold_min_chars,
+            self.config.fold_preview_chars,
+        );
+        let tools = if self.config.action_mode == ActionMode::Text {
+            Vec::new()
+        } else {
+            builtin_tools()
+        };
         let resp = self
             .model
-            .query(&self.messages)
+            .query(&context, &tools)
             .await
             .map_err(StepError::Fatal)?;
-        self.add_message("assistant", resp.content.clone(), resp.extra);
-        Ok(resp.content)
+        let stats = self.model.stats();
+        self.sink.on_event(AgentEvent::ModelStatsUpdated(&stats));
+        self.add_assistant_message(
+            resp.content.clone(),
+            resp.tool_calls.clone(),
+            resp.extra.clone(),
+        );
+        Ok(resp)
     }
 
     async fn run_side_command(&self, cmd: &str) {
@@ -439,10 +594,153 @@ impl DefaultAgent {
         }
     }
 
-    pub async fn run(&mut self, task: &str) -> Result<AgentRunResult> {
-        self.init_run(task)?;
+    async fn review_loop(&mut self, action: &str) -> Result<String, StepError> {
         loop {
-            let result: Result<(), StepError> = async {
+            match self
+                .policy
+                .review_action(action)
+                .await
+                .map_err(StepError::Fatal)?
+            {
+                PolicyDecision::Execute(cmd) => return Ok(cmd),
+                PolicyDecision::RunSideCommand(cmd) => {
+                    self.run_side_command(&cmd).await;
+                }
+                PolicyDecision::Skip(msg) => return Err(StepError::NonTerminating(msg)),
+                PolicyDecision::Exit(msg) => {
+                    return Err(StepError::Terminating(ExitStatus::UserExited, msg));
+                }
+            }
+        }
+    }
+
+    async fn handle_tool_calls(
+        &mut self,
+        calls: &[ToolCall],
+    ) -> Result<Option<AgentRunResult>, StepError> {
+        if calls.len() > 1 {
+            for tc in calls {
+                self.add_tool_message(
+                    &tc.id,
+                    &tc.name,
+                    "Please invoke exactly one tool call per turn.".to_string(),
+                );
+            }
+            return Ok(None);
+        }
+
+        let tc = &calls[0];
+        match tc.name.as_str() {
+            "bash" => {
+                let command = match tc.arguments.get("command").and_then(Value::as_str) {
+                    Some(cmd) if !cmd.trim().is_empty() => cmd.to_string(),
+                    _ => {
+                        self.add_tool_message(
+                            &tc.id,
+                            &tc.name,
+                            "Invalid arguments for `bash`: missing non-empty string field `command`.".to_string(),
+                        );
+                        return Ok(None);
+                    }
+                };
+
+                let approved = match self.review_loop(&command).await {
+                    Ok(cmd) => cmd,
+                    Err(StepError::NonTerminating(msg)) => {
+                        self.add_tool_message(&tc.id, &tc.name, msg);
+                        return Ok(None);
+                    }
+                    Err(StepError::Terminating(exit_status, msg)) => {
+                        self.add_tool_message(&tc.id, &tc.name, msg.clone());
+                        return Ok(Some(AgentRunResult {
+                            exit_status,
+                            result: msg,
+                        }));
+                    }
+                    Err(StepError::Fatal(err)) => return Err(StepError::Fatal(err)),
+                };
+
+                self.sink.on_event(AgentEvent::CommandStart(&approved));
+                let output = match self.execute_command(&approved).await {
+                    Ok(out) => out,
+                    Err(StepError::NonTerminating(msg)) => {
+                        self.add_tool_message(&tc.id, &tc.name, msg);
+                        return Ok(None);
+                    }
+                    Err(other) => return Err(other),
+                };
+
+                let obs = self.format_observation(&output).map_err(StepError::Fatal)?;
+                self.add_tool_message(&tc.id, &tc.name, obs);
+
+                if let Some(summary) = check_submission(&output) {
+                    match self
+                        .policy
+                        .confirm_submission(&summary)
+                        .await
+                        .map_err(StepError::Fatal)?
+                    {
+                        Some(follow_up) => {
+                            self.add_message("user", follow_up, Map::new());
+                        }
+                        None => {
+                            return Ok(Some(AgentRunResult {
+                                exit_status: ExitStatus::Submitted,
+                                result: summary,
+                            }));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            "submit" => {
+                let summary = tc
+                    .arguments
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match self
+                    .policy
+                    .confirm_submission(&summary)
+                    .await
+                    .map_err(StepError::Fatal)?
+                {
+                    Some(follow_up) => {
+                        self.add_tool_message(
+                            &tc.id,
+                            &tc.name,
+                            format!("Submission rejected by user. Follow-up: {follow_up}"),
+                        );
+                        Ok(None)
+                    }
+                    None => {
+                        self.add_tool_message(
+                            &tc.id,
+                            &tc.name,
+                            "Task submission accepted.".to_string(),
+                        );
+                        Ok(Some(AgentRunResult {
+                            exit_status: ExitStatus::Submitted,
+                            result: summary,
+                        }))
+                    }
+                }
+            }
+            other => {
+                self.add_tool_message(
+                    &tc.id,
+                    other,
+                    format!("Unknown tool `{other}`. Available tools: `bash`, `submit`."),
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn run_loop(&mut self) -> Result<AgentRunResult> {
+        loop {
+            let step_outcome: Result<Option<AgentRunResult>, StepError> = async {
                 let (action, from_human) = match self
                     .policy
                     .next_human_action()
@@ -453,12 +751,12 @@ impl DefaultAgent {
                         let wrapped = format!("```bash\n{cmd}\n```");
                         let mut extra = Map::new();
                         extra.insert("source".into(), json!("human"));
-                        self.add_message("assistant", wrapped, extra);
+                        self.add_assistant_message(wrapped, Vec::new(), extra);
                         (cmd, true)
                     }
                     Some(PolicyDecision::RunSideCommand(cmd)) => {
                         self.run_side_command(&cmd).await;
-                        return Ok(());
+                        return Ok(None);
                     }
                     Some(PolicyDecision::Skip(msg)) => {
                         return Err(StepError::NonTerminating(msg));
@@ -467,9 +765,20 @@ impl DefaultAgent {
                         return Err(StepError::Terminating(ExitStatus::UserExited, msg));
                     }
                     None => {
-                        let content = self.query_model().await?;
-                        self.sink.on_event(AgentEvent::AssistantResponse(&content));
-                        let proposed = self.parse_action(&content)?;
+                        let resp = self.query_model().await?;
+                        if !resp.content.is_empty() || resp.tool_calls.is_empty() {
+                            self.sink
+                                .on_event(AgentEvent::AssistantResponse(&resp.content));
+                        }
+                        if !resp.tool_calls.is_empty() {
+                            return self.handle_tool_calls(&resp.tool_calls).await;
+                        }
+                        if self.config.action_mode == ActionMode::Tools {
+                            return Err(StepError::NonTerminating(
+                                prompts::DEFAULT_TOOL_FORMAT_ERROR_TEMPLATE.to_string(),
+                            ));
+                        }
+                        let proposed = self.parse_action(&resp.content)?;
                         (proposed, false)
                     }
                 };
@@ -477,25 +786,7 @@ impl DefaultAgent {
                 let approved_action = if from_human {
                     action
                 } else {
-                    loop {
-                        match self
-                            .policy
-                            .review_action(&action)
-                            .await
-                            .map_err(StepError::Fatal)?
-                        {
-                            PolicyDecision::Execute(cmd) => break cmd,
-                            PolicyDecision::RunSideCommand(cmd) => {
-                                self.run_side_command(&cmd).await;
-                            }
-                            PolicyDecision::Skip(msg) => {
-                                return Err(StepError::NonTerminating(msg));
-                            }
-                            PolicyDecision::Exit(msg) => {
-                                return Err(StepError::Terminating(ExitStatus::UserExited, msg));
-                            }
-                        }
-                    }
+                    self.review_loop(&action).await?
                 };
 
                 self.sink
@@ -520,12 +811,19 @@ impl DefaultAgent {
                 }
 
                 self.record_observation(&output).map_err(StepError::Fatal)?;
-                Ok(())
+                Ok(None)
             }
             .await;
 
-            match result {
-                Ok(()) => {}
+            match step_outcome {
+                Ok(None) => {}
+                Ok(Some(res)) => {
+                    self.sink.on_event(AgentEvent::Finished {
+                        exit_status: res.exit_status,
+                        result: &res.result,
+                    });
+                    return Ok(res);
+                }
                 Err(StepError::NonTerminating(msg)) => {
                     self.add_message("user", msg, Map::new());
                 }
@@ -543,5 +841,47 @@ impl DefaultAgent {
                 Err(StepError::Fatal(err)) => return Err(err),
             }
         }
+    }
+
+    pub async fn run(&mut self, task: &str) -> Result<AgentRunResult> {
+        self.init_run(task)?;
+        self.run_loop().await
+    }
+
+    /// Resume a previously saved session from SQLite or a `.traj.json` file.
+    /// Repairs a dangling assistant turn (pending tool calls or unexecuted text action)
+    /// before continuing the control loop.
+    pub async fn resume(
+        &mut self,
+        task: &str,
+        messages: Vec<Message>,
+        stats: &ModelStats,
+    ) -> Result<AgentRunResult> {
+        self.task = task.to_string();
+        self.messages = messages;
+        self.model.restore_stats(stats);
+        self.start_time = Some(Instant::now());
+
+        if let Some(last) = self.messages.last().cloned() {
+            if last.role == "assistant" {
+                if !last.tool_calls.is_empty() {
+                    for tc in &last.tool_calls {
+                        self.add_tool_message(
+                            &tc.id,
+                            &tc.name,
+                            "Previous session was interrupted before this tool call finished. Please check current state and retry if needed.".to_string(),
+                        );
+                    }
+                } else {
+                    self.add_message(
+                        "user",
+                        "Previous session was interrupted before your action executed. Please continue the task.".to_string(),
+                        Map::new(),
+                    );
+                }
+            }
+        }
+
+        self.run_loop().await
     }
 }

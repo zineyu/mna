@@ -5,16 +5,22 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 
+use crate::dev_env::{
+    extract_bash_bin, merge_dev_envs, render_dev_env_script, validate_dev_env_json_store_paths,
+    DevEnvJson,
+};
 use crate::process::{run_process_group, ExecError, ExecOutput, OutputChunkCallback};
 use crate::project_shell::{
     canonicalize_lossy, default_agent_dir, detect_project_root, ensure_project_flake_file,
     fingerprint_128_hex, project_cache_dir, project_flake_path, DEFAULT_FLAKE_NIX,
 };
+use crate::sandbox::{resolve_sandbox, SandboxMode, SandboxSpec};
 use crate::{EnvInfo, Environment};
 
 const MAX_DEV_ENV_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const DEFAULT_ENV_BUILD_TIMEOUT_SECS: u64 = 300;
+const NO_DEVSHELL_SENTINEL: &str = "__MNA_NO_DEVSHELL__";
 
 const WRAPPER_SCRIPT: &str = r#"__mna_dev_env="$1"
 __mna_cmd="$2"
@@ -73,6 +79,8 @@ pub struct NixEnvironmentConfig {
     pub disable_flake: bool,
     pub nixpkgs_flake: String,
     pub pure: bool,
+    pub sandbox: SandboxMode,
+    pub sandbox_allow_network: bool,
     pub keep_env: Vec<String>,
     pub scrub_env_patterns: Vec<String>,
     pub shell_binary: String,
@@ -95,6 +103,8 @@ impl Default for NixEnvironmentConfig {
             disable_flake: false,
             nixpkgs_flake: "nixpkgs".to_string(),
             pure: false,
+            sandbox: SandboxMode::None,
+            sandbox_allow_network: true,
             keep_env: default_keep_env(),
             scrub_env_patterns: default_scrub_patterns(),
             shell_binary: "bash".to_string(),
@@ -123,8 +133,7 @@ pub struct ResolvedNixShell {
 pub struct PreparedCommand {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub resolved: ResolvedNixShell,
-    pub merge_expr: String,
+    pub expr: String,
 }
 
 #[derive(Debug, Clone)]
@@ -138,11 +147,15 @@ pub struct MaterializedShell {
 
 #[derive(Debug, Default)]
 struct EnvCacheState {
+    project_cache: Option<(String, Option<DevEnvJson>)>,
+    agent_cache: Option<(String, DevEnvJson)>,
     lkg: Option<MaterializedShell>,
     bootstrap_lkg: Option<MaterializedShell>,
     last_failed_fingerprint: Option<String>,
     last_failed_error: Option<String>,
     materialize_count: usize,
+    project_materialize_count: usize,
+    agent_materialize_count: usize,
 }
 
 /// Simple wildcard matcher supporting `*` and `?`.
@@ -238,127 +251,57 @@ pub fn nix_string_literal(s: &str) -> String {
     out
 }
 
-/// Build a runtime Nix expression that merges the project's `flake.nix` devShell
-/// (if present) with the dedicated per-project `flake.nix` devShell.
-pub fn build_merge_expr(resolved: &ResolvedNixShell, nixpkgs_flake: &str) -> String {
-    let nixpkgs_lit = nix_string_literal(nixpkgs_flake);
-    let agent_flake_uri_lit = nix_string_literal(&resolved.agent_flake_uri);
-    let project_flake_uri_expr = match resolved.project_flake_uri.as_deref() {
-        Some(uri) => nix_string_literal(uri),
+/// Build a Nix expression that selects a single flake's devShell without pulling in
+/// an extra `nixpkgs` evaluation.
+pub fn build_flake_shell_expr(
+    flake_uri: &str,
+    devshell_attr: Option<&str>,
+    missing_sentinel: Option<&str>,
+) -> String {
+    let uri_lit = nix_string_literal(flake_uri);
+    let attr_expr = match devshell_attr.filter(|a| !a.is_empty()) {
+        Some(attr) => nix_string_literal(attr),
         None => "null".to_string(),
     };
-    let devshell_expr = match resolved.devshell_attr.as_deref() {
-        Some(attr) if !attr.is_empty() => nix_string_literal(attr),
-        _ => "null".to_string(),
-    };
+    let missing_lit = nix_string_literal(
+        missing_sentinel.unwrap_or("Flake does not define devShells.${system}.default"),
+    );
 
     format!(
         r#"let
   system = builtins.currentSystem;
-  pkgs = (builtins.getFlake {nixpkgs_lit}).legacyPackages.${{system}};
-  lib = pkgs.lib;
-  pickDevShell = fl: attr:
-    let
-      ds = fl.devShells.${{system}} or {{}};
-    in
-      if attr != null && builtins.hasAttr attr ds then ds.${{attr}}
-      else if builtins.hasAttr "default" ds then ds.default
-      else if fl ? devShell && builtins.hasAttr system fl.devShell then fl.devShell.${{system}}
-      else null;
-  agentFlake = builtins.getFlake {agent_flake_uri_lit};
-  agentShell = pickDevShell agentFlake null;
-  projectFlakeUri = {project_flake_uri_expr};
-  projectDevshellAttr = {devshell_expr};
-  projectShell =
-    if projectFlakeUri == null then null
-    else pickDevShell (builtins.getFlake projectFlakeUri) projectDevshellAttr;
-  baseKeys = (builtins.attrNames (pkgs.mkShell {{}}).drvAttrs) ++ [
-    "name" "pname" "version" "src" "phases"
-    "unpackPhase" "patchPhase" "configurePhase" "buildPhase" "checkPhase" "installPhase" "fixupPhase"
-    "dontUnpack" "dontBuild" "dontInstall" "dontFixup"
-    "preferLocalBuild" "allowSubstitutes" "strictDeps"
-    "meta" "passthru" "outputs" "shellHook" "inputsFrom" "packages"
-  ];
-  extractEnv = drv:
-    let
-      attrs = drv.drvAttrs or {{}};
-      filtered = lib.filterAttrs (k: v:
-        !(builtins.elem k baseKeys)
-        && !(lib.hasPrefix "__" k)
-        && (builtins.isString v || builtins.isInt v || builtins.isPath v)
-      ) attrs;
-    in builtins.mapAttrs (_: v: toString v) filtered;
+  fl = builtins.getFlake {uri_lit};
+  ds = fl.devShells.${{system}} or {{}};
+  attr = {attr_expr};
+  shell =
+    if attr != null && builtins.hasAttr attr ds then ds.${{attr}}
+    else if builtins.hasAttr "default" ds then ds.default
+    else if fl ? devShell && builtins.hasAttr system fl.devShell then fl.devShell.${{system}}
+    else null;
 in
-  if agentShell == null then
-    throw "Dedicated agent flake.nix does not define devShells.${{system}}.default"
-  else if projectShell == null then
-    agentShell
-  else
-    pkgs.mkShell {{
-      inputsFrom = [ projectShell agentShell ];
-      env = (extractEnv projectShell) // (extractEnv agentShell);
-    }}"#
+  if shell == null then throw {missing_lit} else shell"#
     )
 }
 
-fn parse_single_quoted_value(line: &str, prefix: &str) -> Option<String> {
-    let rest = line.strip_prefix(prefix)?;
-    let rest = rest.strip_prefix('\'')?;
-    let val = rest.strip_suffix('\'')?;
-    Some(val.to_string())
-}
-
-fn parse_bash_bin_from_dev_env(content: &str, host_env: &BTreeMap<String, String>) -> PathBuf {
-    let mut config_shell = None;
-    for line in content.lines() {
-        if let Some(val) = parse_single_quoted_value(line, "BASH=") {
-            let p = PathBuf::from(&val);
-            if p.is_file() {
-                return p;
-            }
+fn describe_merge_strategy(resolved: &ResolvedNixShell) -> String {
+    let agent_expr = build_flake_shell_expr(&resolved.agent_flake_uri, None, None);
+    match resolved.project_flake_uri.as_deref() {
+        Some(proj_uri) => {
+            let proj_expr = build_flake_shell_expr(
+                proj_uri,
+                resolved.devshell_attr.as_deref(),
+                Some(NO_DEVSHELL_SENTINEL),
+            );
+            format!(
+                "# Merge strategy: nix print-dev-env --json (per-flake cached)\n\
+                 # Project flake:\n{proj_expr}\n\n\
+                 # Agent flake:\n{agent_expr}"
+            )
         }
-        if config_shell.is_none() {
-            if let Some(val) = parse_single_quoted_value(line, "CONFIG_SHELL=") {
-                let p = PathBuf::from(&val);
-                if p.is_file() {
-                    config_shell = Some(p);
-                }
-            }
-        }
+        None => format!(
+            "# Merge strategy: nix print-dev-env --json (standalone agent flake)\n{agent_expr}"
+        ),
     }
-    if let Some(p) = config_shell {
-        return p;
-    }
-    if let Some(path_var) = host_env.get("PATH") {
-        for dir in std::env::split_paths(path_var) {
-            let candidate = dir.join("bash");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    let fallback = PathBuf::from("/bin/bash");
-    if fallback.is_file() {
-        fallback
-    } else {
-        PathBuf::from("bash")
-    }
-}
-
-fn validate_dev_env_store_paths(content: &str) -> bool {
-    for line in content.lines() {
-        if let Some(val) = parse_single_quoted_value(line, "PATH=") {
-            if val.contains('$') {
-                continue;
-            }
-            for entry in val.split(':') {
-                if entry.starts_with("/nix/store/") && !Path::new(entry).exists() {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 fn atomic_write_file(dest: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -403,6 +346,14 @@ impl NixEnvironment {
 
     pub async fn materialize_count(&self) -> usize {
         self.cache.lock().await.materialize_count
+    }
+
+    pub async fn project_materialize_count(&self) -> usize {
+        self.cache.lock().await.project_materialize_count
+    }
+
+    pub async fn agent_materialize_count(&self) -> usize {
+        self.cache.lock().await.agent_materialize_count
     }
 
     pub fn resolve_cwd(&self, cwd: Option<&str>) -> PathBuf {
@@ -560,8 +511,9 @@ impl NixEnvironment {
         out
     }
 
-    pub fn compute_fingerprint(&self, resolved: &ResolvedNixShell) -> String {
+    pub fn compute_agent_fingerprint(&self, resolved: &ResolvedNixShell) -> String {
         let mut owned_parts: Vec<Vec<u8>> = Vec::new();
+        owned_parts.push(b"agent:v2".to_vec());
         owned_parts.push(
             resolved
                 .agent_flake_nix
@@ -569,7 +521,6 @@ impl NixEnvironment {
                 .as_bytes()
                 .to_vec(),
         );
-
         if let Some(agent_dir) = resolved.agent_flake_nix.parent() {
             if let Ok(entries) = std::fs::read_dir(agent_dir) {
                 let mut files: Vec<PathBuf> = entries
@@ -591,7 +542,17 @@ impl NixEnvironment {
                 }
             }
         }
+        owned_parts.push(self.config.nix_bin.as_bytes().to_vec());
+        for flag in &self.config.extra_nix_flags {
+            owned_parts.push(flag.as_bytes().to_vec());
+        }
+        let refs: Vec<&[u8]> = owned_parts.iter().map(Vec::as_slice).collect();
+        fingerprint_128_hex(&refs)
+    }
 
+    pub fn compute_project_fingerprint(&self, resolved: &ResolvedNixShell) -> String {
+        let mut owned_parts: Vec<Vec<u8>> = Vec::new();
+        owned_parts.push(b"project:v2".to_vec());
         owned_parts.push(
             resolved
                 .project_flake_uri
@@ -616,7 +577,6 @@ impl NixEnvironment {
                 }
             }
         }
-
         owned_parts.push(
             resolved
                 .devshell_attr
@@ -625,27 +585,30 @@ impl NixEnvironment {
                 .as_bytes()
                 .to_vec(),
         );
-        owned_parts.push(self.config.nixpkgs_flake.as_bytes().to_vec());
         owned_parts.push(self.config.nix_bin.as_bytes().to_vec());
         for flag in &self.config.extra_nix_flags {
             owned_parts.push(flag.as_bytes().to_vec());
         }
-
         let refs: Vec<&[u8]> = owned_parts.iter().map(Vec::as_slice).collect();
         fingerprint_128_hex(&refs)
     }
 
-    pub fn prepare_materialize_command(
+    pub fn compute_fingerprint(&self, resolved: &ResolvedNixShell) -> String {
+        let agent_fp = self.compute_agent_fingerprint(resolved);
+        let project_fp = self.compute_project_fingerprint(resolved);
+        fingerprint_128_hex(&[b"merged:v2", project_fp.as_bytes(), agent_fp.as_bytes()])
+    }
+
+    pub fn prepare_json_command(
         &self,
-        resolved: &ResolvedNixShell,
+        expr: &str,
         host_env: &BTreeMap<String, String>,
     ) -> PreparedCommand {
-        let merge_expr = build_merge_expr(resolved, &self.config.nixpkgs_flake);
         let env = self.build_host_env(host_env, false);
-
         let mut argv = vec![
             self.config.nix_bin.clone(),
             "print-dev-env".to_string(),
+            "--json".to_string(),
             "--impure".to_string(),
         ];
         if self.config.quiet {
@@ -654,56 +617,36 @@ impl NixEnvironment {
         }
         argv.extend(self.config.extra_nix_flags.iter().cloned());
         argv.push("--expr".to_string());
-        argv.push(merge_expr.clone());
+        argv.push(expr.to_string());
 
         PreparedCommand {
             argv,
             env,
-            resolved: resolved.clone(),
-            merge_expr,
+            expr: expr.to_string(),
         }
     }
 
-    fn load_valid_disk_cache(
-        cache_dir: &Path,
-        fingerprint: &str,
-        resolved: &ResolvedNixShell,
-        nixpkgs_flake: &str,
-        host_env: &BTreeMap<String, String>,
-    ) -> Option<MaterializedShell> {
-        let dev_env_script = cache_dir.join(format!("dev-env-{fingerprint}.sh"));
-        let content = std::fs::read_to_string(&dev_env_script).ok()?;
-        if content.trim().is_empty() {
+    fn load_cached_json(path: &Path) -> Option<DevEnvJson> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: DevEnvJson = serde_json::from_str(&raw).ok()?;
+        if !validate_dev_env_json_store_paths(&parsed) {
             return None;
         }
-        if !validate_dev_env_store_paths(&content) {
-            return None;
-        }
-        let bash_bin = parse_bash_bin_from_dev_env(&content, host_env);
-        if !bash_bin.is_file() {
-            return None;
-        }
-        Some(MaterializedShell {
-            fingerprint: fingerprint.to_string(),
-            dev_env_script,
-            bash_bin,
-            resolved: resolved.clone(),
-            merge_expr: build_merge_expr(resolved, nixpkgs_flake),
-        })
+        Some(parsed)
     }
 
-    async fn run_materialize(
+    async fn run_print_dev_env_json(
         &self,
-        resolved: &ResolvedNixShell,
-        fingerprint: &str,
-        cache_dir: &Path,
+        exec_cwd: &Path,
+        expr: &str,
+        label: &str,
         host_env: &BTreeMap<String, String>,
-    ) -> Result<MaterializedShell, ExecError> {
-        let prepared = self.prepare_materialize_command(resolved, host_env);
+    ) -> Result<DevEnvJson, ExecError> {
+        let prepared = self.prepare_json_command(expr, host_env);
         let out = match run_process_group(
             &prepared.argv,
-            "nix print-dev-env",
-            &resolved.exec_cwd,
+            label,
+            exec_cwd,
             &prepared.env,
             self.config.env_build_timeout,
             MAX_DEV_ENV_BYTES,
@@ -718,11 +661,9 @@ impl NixEnvironment {
                 ..
             }) => {
                 let error = if partial_output.trim().is_empty() {
-                    format!("nix print-dev-env timed out after {timeout_secs} seconds")
+                    format!("{label} timed out after {timeout_secs} seconds")
                 } else {
-                    format!(
-                        "nix print-dev-env timed out after {timeout_secs} seconds:\n{partial_output}"
-                    )
+                    format!("{label} timed out after {timeout_secs} seconds:\n{partial_output}")
                 };
                 return Err(ExecError::EnvBuildFailed {
                     error,
@@ -739,7 +680,7 @@ impl NixEnvironment {
                 out.stdout.trim().to_string()
             } else {
                 format!(
-                    "nix print-dev-env exited with status {} and empty output",
+                    "{label} exited with status {} and empty output",
                     out.returncode
                 )
             };
@@ -749,17 +690,108 @@ impl NixEnvironment {
             });
         }
 
-        let dev_env_script = cache_dir.join(format!("dev-env-{fingerprint}.sh"));
-        atomic_write_file(&dev_env_script, out.stdout.as_bytes())?;
-        let bash_bin = parse_bash_bin_from_dev_env(&out.stdout, host_env);
-
-        Ok(MaterializedShell {
-            fingerprint: fingerprint.to_string(),
-            dev_env_script,
-            bash_bin,
-            resolved: resolved.clone(),
-            merge_expr: prepared.merge_expr,
+        serde_json::from_str::<DevEnvJson>(&out.stdout).map_err(|e| ExecError::EnvBuildFailed {
+            error: format!("failed to parse {label} JSON output: {e}"),
+            lkg_available: false,
         })
+    }
+
+    async fn load_or_materialize_agent(
+        &self,
+        state: &mut EnvCacheState,
+        resolved: &ResolvedNixShell,
+        agent_fp: &str,
+        cache_dir: &Path,
+        host_env: &BTreeMap<String, String>,
+    ) -> Result<DevEnvJson, ExecError> {
+        if let Some((fp, env)) = &state.agent_cache {
+            if fp == agent_fp && validate_dev_env_json_store_paths(env) {
+                return Ok(env.clone());
+            }
+        }
+        let disk_path = cache_dir.join(format!("agent-{agent_fp}.json"));
+        if let Some(cached) = Self::load_cached_json(&disk_path) {
+            state.agent_cache = Some((agent_fp.to_string(), cached.clone()));
+            return Ok(cached);
+        }
+
+        let expr = build_flake_shell_expr(&resolved.agent_flake_uri, None, None);
+        let parsed = self
+            .run_print_dev_env_json(
+                &resolved.exec_cwd,
+                &expr,
+                "nix print-dev-env (agent)",
+                host_env,
+            )
+            .await?;
+        if let Ok(raw) = serde_json::to_vec(&parsed) {
+            let _ = atomic_write_file(&disk_path, &raw);
+        }
+        state.agent_materialize_count += 1;
+        state.agent_cache = Some((agent_fp.to_string(), parsed.clone()));
+        Ok(parsed)
+    }
+
+    async fn load_or_materialize_project(
+        &self,
+        state: &mut EnvCacheState,
+        resolved: &ResolvedNixShell,
+        project_fp: &str,
+        cache_dir: &Path,
+        host_env: &BTreeMap<String, String>,
+    ) -> Result<Option<DevEnvJson>, ExecError> {
+        let Some(proj_uri) = resolved.project_flake_uri.as_deref() else {
+            return Ok(None);
+        };
+
+        if let Some((fp, env_opt)) = &state.project_cache {
+            if fp == project_fp {
+                match env_opt {
+                    Some(env) if validate_dev_env_json_store_paths(env) => {
+                        return Ok(Some(env.clone()));
+                    }
+                    None => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+
+        let disk_path = cache_dir.join(format!("project-{project_fp}.json"));
+        if let Some(cached) = Self::load_cached_json(&disk_path) {
+            state.project_cache = Some((project_fp.to_string(), Some(cached.clone())));
+            return Ok(Some(cached));
+        }
+
+        let expr = build_flake_shell_expr(
+            proj_uri,
+            resolved.devshell_attr.as_deref(),
+            Some(NO_DEVSHELL_SENTINEL),
+        );
+        match self
+            .run_print_dev_env_json(
+                &resolved.exec_cwd,
+                &expr,
+                "nix print-dev-env (project)",
+                host_env,
+            )
+            .await
+        {
+            Ok(parsed) => {
+                if let Ok(raw) = serde_json::to_vec(&parsed) {
+                    let _ = atomic_write_file(&disk_path, &raw);
+                }
+                state.project_materialize_count += 1;
+                state.project_cache = Some((project_fp.to_string(), Some(parsed.clone())));
+                Ok(Some(parsed))
+            }
+            Err(ExecError::EnvBuildFailed { error, .. })
+                if error.contains(NO_DEVSHELL_SENTINEL) =>
+            {
+                state.project_cache = Some((project_fp.to_string(), None));
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     async fn try_materialize_bootstrap(
@@ -776,40 +808,51 @@ impl NixEnvironment {
         if std::fs::write(&bootstrap_flake, DEFAULT_FLAKE_NIX).is_err() {
             return None;
         }
+        let bootstrap_uri = Self::flake_dir_uri(&bootstrap_flake);
         let bootstrap_resolved = ResolvedNixShell {
             exec_cwd: resolved.exec_cwd.clone(),
             project_root: resolved.project_root.clone(),
             is_git_project: resolved.is_git_project,
             agent_flake_nix: canonicalize_lossy(&bootstrap_flake),
-            agent_flake_uri: Self::flake_dir_uri(&bootstrap_flake),
+            agent_flake_uri: bootstrap_uri.clone(),
             project_flake_uri: None,
             devshell_attr: None,
         };
         let fp = format!(
             "bootstrap-{}",
-            fingerprint_128_hex(&[
-                DEFAULT_FLAKE_NIX.as_bytes(),
-                self.config.nixpkgs_flake.as_bytes(),
-            ])
+            fingerprint_128_hex(&[DEFAULT_FLAKE_NIX.as_bytes()])
         );
-        if let Some(cached) = Self::load_valid_disk_cache(
-            cache_dir,
-            &fp,
-            &bootstrap_resolved,
-            &self.config.nixpkgs_flake,
-            host_env,
-        ) {
-            return Some(cached);
-        }
-        self.run_materialize(&bootstrap_resolved, &fp, cache_dir, host_env)
+        let expr = build_flake_shell_expr(&bootstrap_uri, None, None);
+        let env = self
+            .run_print_dev_env_json(
+                &bootstrap_resolved.exec_cwd,
+                &expr,
+                "nix print-dev-env (bootstrap)",
+                host_env,
+            )
             .await
-            .ok()
+            .ok()?;
+        let script = render_dev_env_script(&env);
+        let dev_env_script = cache_dir.join(format!("dev-env-{fp}.sh"));
+        atomic_write_file(&dev_env_script, script.as_bytes()).ok()?;
+        let bash_bin = extract_bash_bin(&env, host_env);
+        Some(MaterializedShell {
+            fingerprint: fp,
+            dev_env_script,
+            bash_bin,
+            merge_expr: describe_merge_strategy(&bootstrap_resolved),
+            resolved: bootstrap_resolved,
+        })
     }
 
-    /// Materialize the merged Nix devShell into a cached `dev-env-<fp>.sh` script.
+    /// Materialize the merged Nix devShell by independently evaluating and JSON-caching
+    /// project and agent flakes, then merging their environments in Rust.
     pub async fn materialize(&self, cwd: Option<&str>) -> Result<MaterializedShell, ExecError> {
         let resolved = self.ensure_and_resolve(cwd)?;
-        let fp = self.compute_fingerprint(&resolved);
+        let agent_fp = self.compute_agent_fingerprint(&resolved);
+        let project_fp = self.compute_project_fingerprint(&resolved);
+        let merged_fp =
+            fingerprint_128_hex(&[b"merged:v2", project_fp.as_bytes(), agent_fp.as_bytes()]);
         let cache_dir = project_cache_dir(&resolved.agent_flake_nix, &resolved.project_root);
         let host_env: BTreeMap<String, String> = std::env::vars().collect();
 
@@ -818,7 +861,9 @@ impl NixEnvironment {
             .lkg
             .as_ref()
             .filter(|lkg| {
-                lkg.fingerprint == fp && lkg.dev_env_script.is_file() && lkg.bash_bin.is_file()
+                lkg.fingerprint == merged_fp
+                    && lkg.dev_env_script.is_file()
+                    && lkg.bash_bin.is_file()
             })
             .cloned()
         {
@@ -827,30 +872,11 @@ impl NixEnvironment {
             return Ok(lkg);
         }
 
-        if let Some(cached) = Self::load_valid_disk_cache(
-            &cache_dir,
-            &fp,
-            &resolved,
-            &self.config.nixpkgs_flake,
-            &host_env,
-        ) {
-            state.lkg = Some(cached.clone());
-            state.last_failed_fingerprint = None;
-            state.last_failed_error = None;
-            return Ok(cached);
-        }
-
-        match self
-            .run_materialize(&resolved, &fp, &cache_dir, &host_env)
-            .await
-        {
-            Ok(mat) => {
-                state.materialize_count += 1;
-                state.lkg = Some(mat.clone());
-                state.last_failed_fingerprint = None;
-                state.last_failed_error = None;
-                Ok(mat)
-            }
+        let agent_res = self
+            .load_or_materialize_agent(&mut state, &resolved, &agent_fp, &cache_dir, &host_env)
+            .await;
+        let agent_env = match agent_res {
+            Ok(env) => env,
             Err(ExecError::EnvBuildFailed { error, .. }) => {
                 if state.lkg.is_none() && state.bootstrap_lkg.is_none() {
                     state.bootstrap_lkg = self
@@ -858,15 +884,56 @@ impl NixEnvironment {
                         .await;
                 }
                 let lkg_available = state.lkg.is_some() || state.bootstrap_lkg.is_some();
-                state.last_failed_fingerprint = Some(fp);
+                state.last_failed_fingerprint = Some(merged_fp);
                 state.last_failed_error = Some(error.clone());
-                Err(ExecError::EnvBuildFailed {
+                return Err(ExecError::EnvBuildFailed {
                     error,
                     lkg_available,
-                })
+                });
             }
-            Err(other) => Err(other),
-        }
+            Err(other) => return Err(other),
+        };
+
+        let project_res = self
+            .load_or_materialize_project(&mut state, &resolved, &project_fp, &cache_dir, &host_env)
+            .await;
+        let project_env = match project_res {
+            Ok(env_opt) => env_opt,
+            Err(ExecError::EnvBuildFailed { error, .. }) => {
+                if state.lkg.is_none() && state.bootstrap_lkg.is_none() {
+                    state.bootstrap_lkg = self
+                        .try_materialize_bootstrap(&resolved, &cache_dir, &host_env)
+                        .await;
+                }
+                let lkg_available = state.lkg.is_some() || state.bootstrap_lkg.is_some();
+                state.last_failed_fingerprint = Some(merged_fp);
+                state.last_failed_error = Some(error.clone());
+                return Err(ExecError::EnvBuildFailed {
+                    error,
+                    lkg_available,
+                });
+            }
+            Err(other) => return Err(other),
+        };
+
+        let merged_env = merge_dev_envs(project_env.as_ref(), &agent_env);
+        let script = render_dev_env_script(&merged_env);
+        let dev_env_script = cache_dir.join(format!("dev-env-{merged_fp}.sh"));
+        atomic_write_file(&dev_env_script, script.as_bytes())?;
+        let bash_bin = extract_bash_bin(&merged_env, &host_env);
+
+        let mat = MaterializedShell {
+            fingerprint: merged_fp,
+            dev_env_script,
+            bash_bin,
+            merge_expr: describe_merge_strategy(&resolved),
+            resolved,
+        };
+        state.materialize_count += 1;
+        state.lkg = Some(mat.clone());
+        state.last_failed_fingerprint = None;
+        state.last_failed_error = None;
+        Ok(mat)
     }
 
     async fn run_in_materialized_shell(
@@ -880,20 +947,40 @@ impl NixEnvironment {
     ) -> Result<ExecOutput, ExecError> {
         let host_env: BTreeMap<String, String> = std::env::vars().collect();
         let exec_env = self.build_host_env(&host_env, self.config.pure);
-        let hook_log = tempfile::NamedTempFile::new()?;
+        // Dedicated temp directory so sandboxing never exposes host /tmp.
+        let hook_dir = tempfile::TempDir::new()?;
+        let hook_log_path = hook_dir.path().join("hook.log");
         let pure_flag = if self.config.pure { "1" } else { "0" };
 
-        let argv = vec![
+        let inner_argv = vec![
             mat.bash_bin.to_string_lossy().into_owned(),
             "-c".to_string(),
             WRAPPER_SCRIPT.to_string(),
             "--".to_string(),
             mat.dev_env_script.to_string_lossy().into_owned(),
             command.to_string(),
-            hook_log.path().to_string_lossy().into_owned(),
+            hook_log_path.to_string_lossy().into_owned(),
             self.config.shell_binary.clone(),
             pure_flag.to_string(),
         ];
+
+        let sandbox = resolve_sandbox(self.config.sandbox)?;
+        let mut rw_paths = vec![hook_dir.path().to_path_buf()];
+        if let Some(agent_dir) = mat.resolved.agent_flake_nix.parent() {
+            rw_paths.push(agent_dir.to_path_buf());
+        }
+        let mut ro_paths = Vec::new();
+        if let Some(cache_dir) = mat.dev_env_script.parent() {
+            ro_paths.push(cache_dir.to_path_buf());
+        }
+        let spec = SandboxSpec {
+            project_root: mat.resolved.project_root.clone(),
+            exec_cwd: exec_cwd.to_path_buf(),
+            rw_paths,
+            ro_paths,
+            allow_network: self.config.sandbox_allow_network,
+        };
+        let argv = sandbox.wrap_command(&inner_argv, &spec)?;
 
         let mut out = run_process_group(
             &argv,
@@ -906,7 +993,7 @@ impl NixEnvironment {
         )
         .await?;
 
-        out.hook_output = read_file_capped(hook_log.path(), self.config.max_output_bytes);
+        out.hook_output = read_file_capped(&hook_log_path, self.config.max_output_bytes);
         out.env_warning = env_warning;
         Ok(out)
     }
@@ -928,6 +1015,7 @@ impl NixEnvironment {
                 .devshell_attr
                 .unwrap_or_else(|| "default".to_string()),
             nix_pure: self.config.pure,
+            sandbox: self.config.sandbox.as_str().to_string(),
             env_type: "nix".to_string(),
             system,
             release,

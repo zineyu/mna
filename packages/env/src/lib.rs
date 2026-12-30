@@ -1,13 +1,19 @@
+pub mod dev_env;
 pub mod nix;
 pub mod process;
 pub mod project_shell;
+pub mod sandbox;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub use dev_env::{
+    extract_bash_bin, merge_dev_envs, render_dev_env_script, shell_single_quote,
+    validate_dev_env_json_store_paths, DevEnvJson, DevEnvVar,
+};
 pub use nix::{
-    percent_encode_uri_path, MaterializedShell, NixEnvironment, NixEnvironmentConfig,
-    PreparedCommand, ResolvedNixShell,
+    build_flake_shell_expr, percent_encode_uri_path, MaterializedShell, NixEnvironment,
+    NixEnvironmentConfig, PreparedCommand, ResolvedNixShell,
 };
 pub use process::{
     combine_output, run_process_group, BoundedByteBuffer, ExecError, ExecOutput,
@@ -17,6 +23,10 @@ pub use project_shell::{
     default_agent_dir, detect_project_root, ensure_project_flake_file, fingerprint_128_hex,
     project_cache_dir, project_flake_dir, project_flake_path, project_slug_and_hash,
     DEFAULT_FLAKE_NIX,
+};
+pub use sandbox::{
+    generate_seatbelt_profile, resolve_sandbox, BwrapSandbox, NoopSandbox, ProcessSandbox,
+    SandboxExecSandbox, SandboxMode, SandboxSpec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +38,7 @@ pub struct EnvInfo {
     pub project_flake_uri: String,
     pub devshell_attr: String,
     pub nix_pure: bool,
+    pub sandbox: String,
     pub env_type: String,
     pub system: String,
     pub release: String,

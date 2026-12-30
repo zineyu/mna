@@ -3,13 +3,17 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest};
+use genai::chat::{
+    CacheControl, ChatMessage, ChatOptions, ChatRequest, ContentPart, MessageContent, Tool,
+    ToolCall as GenAiToolCall, ToolResponse,
+};
 use genai::resolver::{AuthData, Endpoint};
 use genai::{Client, ModelIden, WebConfig};
 use serde_json::{json, Map, Value};
 
 use crate::{
     compute_cost, is_retryable_status, Message, Model, ModelConfig, ModelResponse, ModelStats,
+    ToolCall, ToolDefinition,
 };
 
 pub struct GenAiModel {
@@ -19,6 +23,7 @@ pub struct GenAiModel {
     options: ChatOptions,
     pub n_calls: usize,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub cost: f64,
 }
@@ -107,6 +112,9 @@ impl GenAiModel {
         if let Some(top_p) = config.top_p {
             options = options.with_top_p(top_p);
         }
+        if config.prompt_caching {
+            options = options.with_cache_control(CacheControl::Ephemeral);
+        }
 
         Ok(Self {
             config,
@@ -115,35 +123,102 @@ impl GenAiModel {
             options,
             n_calls: 0,
             prompt_tokens: 0,
+            cached_tokens: 0,
             completion_tokens: 0,
             cost: 0.0,
         })
     }
 
-    fn build_request(&self, messages: &[Message]) -> Result<ChatRequest> {
+    fn build_request(&self, messages: &[Message], tools: &[ToolDefinition]) -> Result<ChatRequest> {
         let mut system_parts = Vec::new();
         let mut chat_messages = Vec::new();
         for message in messages {
             match message.role.as_str() {
                 "system" => system_parts.push(message.content.as_str()),
                 "user" => chat_messages.push(ChatMessage::user(message.content.clone())),
-                "assistant" => chat_messages.push(ChatMessage::assistant(message.content.clone())),
-                "tool" => chat_messages.push(ChatMessage::tool(message.content.clone())),
+                "assistant" => {
+                    if message.tool_calls.is_empty() {
+                        chat_messages.push(ChatMessage::assistant(message.content.clone()));
+                    } else {
+                        let mut parts = Vec::new();
+                        if !message.content.is_empty() {
+                            parts.push(ContentPart::Text(message.content.clone()));
+                        }
+                        for tc in &message.tool_calls {
+                            parts.push(ContentPart::ToolCall(GenAiToolCall {
+                                call_id: tc.id.clone(),
+                                fn_name: tc.name.clone(),
+                                fn_arguments: tc.arguments.clone(),
+                                thought_signatures: None,
+                            }));
+                        }
+                        chat_messages
+                            .push(ChatMessage::assistant(MessageContent::from_parts(parts)));
+                    }
+                }
+                "tool" => {
+                    if let Some(call_id) = &message.tool_call_id {
+                        let mut tr = ToolResponse::new(call_id.clone(), message.content.clone());
+                        if let Some(name) = &message.tool_name {
+                            tr = tr.with_fn_name(name.clone());
+                        }
+                        chat_messages.push(ChatMessage::from(tr));
+                    } else {
+                        chat_messages.push(ChatMessage::tool(message.content.clone()));
+                    }
+                }
                 other => return Err(anyhow!("unsupported message role: {other}")),
             }
         }
+
+        if self.config.prompt_caching {
+            if let Some(last) = chat_messages.pop() {
+                chat_messages.push(last.with_options(CacheControl::Ephemeral));
+            }
+            if !system_parts.is_empty() {
+                chat_messages.insert(
+                    0,
+                    ChatMessage::system(system_parts.join("\n\n"))
+                        .with_options(CacheControl::Ephemeral),
+                );
+            }
+        }
+
         let mut request = ChatRequest::new(chat_messages);
-        if !system_parts.is_empty() {
+        if !self.config.prompt_caching && !system_parts.is_empty() {
             request = request.with_system(system_parts.join("\n\n"));
         }
+
+        if !tools.is_empty() {
+            let last_idx = tools.len() - 1;
+            let genai_tools: Vec<Tool> = tools
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    let mut tool = Tool::new(t.name.clone())
+                        .with_description(t.description.clone())
+                        .with_schema(t.parameters.clone());
+                    if self.config.prompt_caching && idx == last_idx {
+                        tool = tool.with_cache_control(CacheControl::Ephemeral);
+                    }
+                    tool
+                })
+                .collect();
+            request = request.with_tools(genai_tools);
+        }
+
         Ok(request)
     }
 }
 
 #[async_trait]
 impl Model for GenAiModel {
-    async fn query(&mut self, messages: &[Message]) -> Result<ModelResponse> {
-        let request = self.build_request(messages)?;
+    async fn query(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> Result<ModelResponse> {
+        let request = self.build_request(messages, tools)?;
         let model = ModelIden::new(self.adapter_kind, self.config.model_name.clone());
         let attempts = self.config.max_retries.max(1);
 
@@ -179,7 +254,23 @@ impl Model for GenAiModel {
         };
 
         let prompt_tokens = response.usage.prompt_tokens.unwrap_or(0).max(0) as u64;
+        let cached_tokens = response
+            .usage
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+            .unwrap_or(0)
+            .max(0) as u64;
         let completion_tokens = response.usage.completion_tokens.unwrap_or(0).max(0) as u64;
+        let tool_calls: Vec<ToolCall> = response
+            .tool_calls()
+            .into_iter()
+            .map(|tc| ToolCall {
+                id: tc.call_id.clone(),
+                name: tc.fn_name.clone(),
+                arguments: tc.fn_arguments.clone(),
+            })
+            .collect();
         let content = response.into_texts().join("\n");
         let call_cost = compute_cost(
             prompt_tokens,
@@ -190,6 +281,7 @@ impl Model for GenAiModel {
 
         self.n_calls += 1;
         self.prompt_tokens += prompt_tokens;
+        self.cached_tokens += cached_tokens;
         self.completion_tokens += completion_tokens;
         self.cost += call_cost;
 
@@ -198,6 +290,7 @@ impl Model for GenAiModel {
             "usage".into(),
             json!({
                 "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
                 "completion_tokens": completion_tokens,
             }),
         );
@@ -207,7 +300,11 @@ impl Model for GenAiModel {
             Value::String(self.config.model_name.clone()),
         );
 
-        Ok(ModelResponse { content, extra })
+        Ok(ModelResponse {
+            content,
+            tool_calls,
+            extra,
+        })
     }
 
     fn stats(&self) -> ModelStats {
@@ -216,8 +313,17 @@ impl Model for GenAiModel {
             model_name: self.config.model_name.clone(),
             n_calls: self.n_calls,
             prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
             completion_tokens: self.completion_tokens,
             cost: self.cost,
         }
+    }
+
+    fn restore_stats(&mut self, stats: &ModelStats) {
+        self.n_calls = stats.n_calls;
+        self.prompt_tokens = stats.prompt_tokens;
+        self.cached_tokens = stats.cached_tokens;
+        self.completion_tokens = stats.completion_tokens;
+        self.cost = stats.cost;
     }
 }

@@ -70,7 +70,7 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
             "Verify updated flake shell and submit.\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"\n```"
                 .to_string(),
         ],
-        cost_per_call: 0.0,
+        ..Default::default()
     }));
 
     let mut agent = DefaultAgent::new(model, Box::new(nix_env), AgentConfig::default());

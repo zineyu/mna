@@ -7,38 +7,80 @@ use genai::adapter::AdapterKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use deterministic::{DeterministicModel, DeterministicModelConfig};
+pub use deterministic::{DeterministicModel, DeterministicModelConfig, DeterministicStep};
 pub use genai_model::GenAiModel;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
     pub content: String,
     pub timestamp: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
+}
+
+impl Message {
+    pub fn text(role: impl Into<String>, content: impl Into<String>, timestamp: f64) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            timestamp,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            extra: Map::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelResponse {
     pub content: String,
+    pub tool_calls: Vec<ToolCall>,
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelStats {
     pub provider: String,
     pub model_name: String,
     pub n_calls: usize,
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub cost: f64,
 }
 
 #[async_trait]
 pub trait Model: Send {
-    async fn query(&mut self, messages: &[Message]) -> Result<ModelResponse>;
+    async fn query(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> Result<ModelResponse>;
     fn stats(&self) -> ModelStats;
+    fn restore_stats(&mut self, _stats: &ModelStats) {}
 }
 
 pub fn compute_cost(
@@ -96,6 +138,8 @@ pub struct ModelConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub prompt_caching: bool,
 }
 
 impl Default for ModelConfig {
@@ -113,6 +157,7 @@ impl Default for ModelConfig {
             base_url: None,
             api_key: None,
             api_key_env: None,
+            prompt_caching: false,
         }
     }
 }
