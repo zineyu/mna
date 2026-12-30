@@ -1,27 +1,34 @@
+pub mod cache;
 pub mod dev_env;
+pub mod flake;
+pub mod host_env;
 pub mod nix;
 pub mod process;
-pub mod project_shell;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub use cache::{
+    compute_agent_fingerprint, compute_merged_fingerprint, compute_project_fingerprint,
+    MaterializedShell,
+};
 pub use dev_env::{
     extract_bash_bin, merge_dev_envs, render_dev_env_script, shell_single_quote,
     validate_dev_env_json_store_paths, DevEnvJson, DevEnvVar,
 };
-pub use nix::{
-    build_flake_shell_expr, percent_encode_uri_path, MaterializedShell, NixEnvironment,
-    NixEnvironmentConfig, PreparedCommand, ResolvedNixShell,
+pub use flake::{
+    build_flake_shell_expr, default_agent_dir, detect_project_root, ensure_project_flake_file,
+    fingerprint_128_hex, nix_string_literal, percent_encode_uri_path, project_cache_dir,
+    project_flake_dir, project_flake_path, project_slug_and_hash, ResolvedNixShell,
+    DEFAULT_FLAKE_NIX,
 };
+pub use host_env::{
+    default_keep_env, default_scrub_patterns, filter_host_env, glob_match, platform_info,
+};
+pub use nix::{NixEnvironment, NixEnvironmentConfig, PreparedCommand};
 pub use process::{
     combine_output, run_process_group, BoundedByteBuffer, ExecError, ExecOutput,
     OutputChunkCallback, OutputStream,
-};
-pub use project_shell::{
-    default_agent_dir, detect_project_root, ensure_project_flake_file, fingerprint_128_hex,
-    project_cache_dir, project_flake_dir, project_flake_path, project_slug_and_hash,
-    DEFAULT_FLAKE_NIX,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

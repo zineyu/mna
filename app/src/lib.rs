@@ -1,5 +1,6 @@
 pub mod cli;
-pub mod interactive;
+pub mod commands;
+pub mod hooks;
 
 pub use mini_nix_agent_agent as agent;
 pub use mini_nix_agent_env as env;

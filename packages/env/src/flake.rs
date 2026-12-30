@@ -1,7 +1,19 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const DEFAULT_FLAKE_NIX: &str = include_str!("../../../nix/default-flake.nix");
+pub const NO_DEVSHELL_SENTINEL: &str = "__MNA_NO_DEVSHELL__";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedNixShell {
+    pub exec_cwd: PathBuf,
+    pub project_root: PathBuf,
+    pub is_git_project: bool,
+    pub agent_flake_nix: PathBuf,
+    pub agent_flake_uri: String,
+    pub project_flake_uri: Option<String>,
+    pub devshell_attr: Option<String>,
+}
 
 pub fn canonicalize_lossy(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -46,6 +58,34 @@ pub fn detect_project_root(cwd: &Path) -> (PathBuf, bool) {
     }
 
     (resolved_cwd, false)
+}
+
+pub fn is_git_tracked(dir: &Path, filename: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--error-unmatch", filename])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn resolve_local_flake_uri(dir: &Path) -> String {
+    let resolved = canonicalize_lossy(dir);
+    let encoded = percent_encode_uri_path(&resolved);
+    if is_git_tracked(&resolved, "flake.nix") {
+        format!("git+file://{encoded}")
+    } else {
+        format!("path:{encoded}")
+    }
+}
+
+pub fn flake_dir_uri(flake_nix: &Path) -> String {
+    let dir = flake_nix.parent().unwrap_or_else(|| Path::new("."));
+    let resolved = canonicalize_lossy(dir);
+    format!("path:{}", percent_encode_uri_path(&resolved))
 }
 
 fn fnv1a_64_seeded(seed: u64, parts: &[&[u8]]) -> u64 {
@@ -160,4 +200,96 @@ pub fn ensure_project_flake_file(
     );
     std::fs::write(flake_path, content)?;
     Ok(true)
+}
+
+/// Percent-encode a filesystem path for safe use in `path:` and `git+file://` URIs.
+pub fn percent_encode_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if safe {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Format a Rust string as a safe Nix double-quoted string literal.
+pub fn nix_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '$' if chars.peek() == Some(&'{') => {
+                out.push_str("\\${");
+                chars.next();
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build a Nix expression that selects a single flake's devShell without pulling in
+/// an extra `nixpkgs` evaluation.
+pub fn build_flake_shell_expr(
+    flake_uri: &str,
+    devshell_attr: Option<&str>,
+    missing_sentinel: Option<&str>,
+) -> String {
+    let uri_lit = nix_string_literal(flake_uri);
+    let attr_expr = match devshell_attr.filter(|a| !a.is_empty()) {
+        Some(attr) => nix_string_literal(attr),
+        None => "null".to_string(),
+    };
+    let missing_lit = nix_string_literal(
+        missing_sentinel.unwrap_or("Flake does not define devShells.${system}.default"),
+    );
+
+    format!(
+        r#"let
+  system = builtins.currentSystem;
+  fl = builtins.getFlake {uri_lit};
+  ds = fl.devShells.${{system}} or {{}};
+  attr = {attr_expr};
+  shell =
+    if attr != null && builtins.hasAttr attr ds then ds.${{attr}}
+    else if builtins.hasAttr "default" ds then ds.default
+    else if fl ? devShell && builtins.hasAttr system fl.devShell then fl.devShell.${{system}}
+    else null;
+in
+  if shell == null then throw {missing_lit} else shell"#
+    )
+}
+
+pub fn describe_merge_strategy(resolved: &ResolvedNixShell) -> String {
+    let agent_expr = build_flake_shell_expr(&resolved.agent_flake_uri, None, None);
+    match resolved.project_flake_uri.as_deref() {
+        Some(proj_uri) => {
+            let proj_expr = build_flake_shell_expr(
+                proj_uri,
+                resolved.devshell_attr.as_deref(),
+                Some(NO_DEVSHELL_SENTINEL),
+            );
+            format!(
+                "# Merge strategy: nix print-dev-env --json (per-flake cached)\n\
+                 # Project flake:\n{proj_expr}\n\n\
+                 # Agent flake:\n{agent_expr}"
+            )
+        }
+        None => format!(
+            "# Merge strategy: nix print-dev-env --json (standalone agent flake)\n{agent_expr}"
+        ),
+    }
 }

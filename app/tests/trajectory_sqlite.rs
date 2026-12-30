@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use mini_nix_agent::agent::{ActionMode, AgentConfig, DefaultAgent, ExitStatus};
+use mini_nix_agent::agent::{ActionMode, Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
-use mini_nix_agent::interactive::SqliteTrajectorySink;
+use mini_nix_agent::hooks::SqliteTrajectorySink;
 use mini_nix_agent::model::{DeterministicModel, DeterministicStep, Message, ModelStats, ToolCall};
 use mini_nix_agent::trajectory::{load_trajectory_json, save_trajectory, SqliteTrajectoryStore};
 use serde_json::json;
@@ -195,7 +195,7 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
         0.1,
     ));
     let env = Box::new(StaticEnv::new(vec![]));
-    let mut agent = DefaultAgent::with_hooks(
+    let mut agent = Agent::with_hooks(
         model,
         env,
         AgentConfig {

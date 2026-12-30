@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use clap::Parser;
 use mini_nix_agent::agent::{
-    build_model_context, check_submission, ActionMode, AgentConfig, DefaultAgent, ExitStatus,
-    HumanAction, HumanInput, NoopEventSink,
+    build_model_context, check_submission, ActionMode, Agent, AgentConfig, ExitStatus, HumanAction,
+    HumanInput, NoopEventSink,
 };
 use mini_nix_agent::cli::{Cli, Commands};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
@@ -101,7 +101,7 @@ async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
         )),
     ]);
 
-    let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let run_res = agent.run("Inspect the repo").await.unwrap();
     assert_eq!(run_res.exit_status, ExitStatus::Submitted);
     assert!(run_res.result.contains("All done!"));
@@ -152,7 +152,7 @@ async fn agent_recovers_from_format_errors() {
         0,
     ))]);
 
-    let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Test format errors").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert_eq!(commands.lock().unwrap().len(), 1);
@@ -181,7 +181,7 @@ async fn agent_recovers_from_timeout() {
         )),
     ]);
 
-    let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Handle timeout").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert!(res.result.contains("recovered"));
@@ -218,7 +218,7 @@ async fn agent_recovers_from_env_build_failed() {
         )),
     ]);
 
-    let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Repair flake").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert!(agent.messages[3].content.contains("syntax error"));
@@ -236,7 +236,7 @@ async fn agent_enforces_step_and_cost_limits() {
     };
     let model_step = det_model(vec!["```bash\necho 1\n```", "```bash\necho 2\n```"], 0.0);
     let (env_step, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
-    let mut agent_step = DefaultAgent::new(model_step, Box::new(env_step), cfg_step);
+    let mut agent_step = Agent::new(model_step, Box::new(env_step), cfg_step);
     let res_step = agent_step.run("Hit step limit").await.unwrap();
     assert_eq!(res_step.exit_status, ExitStatus::LimitsExceeded);
     assert!(res_step.result.contains("Step limit reached"));
@@ -248,7 +248,7 @@ async fn agent_enforces_step_and_cost_limits() {
     };
     let model_cost = det_model(vec!["```bash\necho 1\n```", "```bash\necho 2\n```"], 1.5);
     let (env_cost, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
-    let mut agent_cost = DefaultAgent::new(model_cost, Box::new(env_cost), cfg_cost);
+    let mut agent_cost = Agent::new(model_cost, Box::new(env_cost), cfg_cost);
     let res_cost = agent_cost.run("Hit cost limit").await.unwrap();
     assert_eq!(res_cost.exit_status, ExitStatus::LimitsExceeded);
     assert!(res_cost.result.contains("Cost limit reached"));
@@ -276,7 +276,7 @@ async fn agent_truncates_long_output() {
         )),
     ]);
 
-    let mut agent = DefaultAgent::new(model, Box::new(env), cfg);
+    let mut agent = Agent::new(model, Box::new(env), cfg);
     let res = agent.run("Read big output").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     let obs = &agent.messages[3].content;
@@ -331,7 +331,7 @@ async fn agent_human_input_executes_and_exits() {
         ]),
     };
 
-    let mut agent = DefaultAgent::with_hooks(
+    let mut agent = Agent::with_hooks(
         model,
         Box::new(env),
         AgentConfig::default(),
@@ -356,7 +356,7 @@ async fn agent_native_tool_calling_bash_and_submit_directly() {
     );
     let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
 
-    let mut agent = DefaultAgent::new(
+    let mut agent = Agent::new(
         model,
         Box::new(env),
         AgentConfig {
@@ -389,7 +389,7 @@ async fn agent_auto_mode_falls_back_to_text_blocks_and_tools_mode_enforces_tools
         "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nfallback_ok\n",
         0,
     ))]);
-    let mut agent_auto = DefaultAgent::new(
+    let mut agent_auto = Agent::new(
         model_auto,
         Box::new(env_auto),
         AgentConfig {
@@ -410,7 +410,7 @@ async fn agent_auto_mode_falls_back_to_text_blocks_and_tools_mode_enforces_tools
         0.0,
     );
     let (env_tools, commands_tools) = FakeEnv::new(vec![]);
-    let mut agent_tools = DefaultAgent::new(
+    let mut agent_tools = Agent::new(
         model_tools,
         Box::new(env_tools),
         AgentConfig {
@@ -451,7 +451,7 @@ async fn agent_rejects_multiple_tool_calls_with_paired_tool_responses() {
         0.0,
     );
     let (env, commands) = FakeEnv::new(vec![]);
-    let mut agent = DefaultAgent::new(
+    let mut agent = Agent::new(
         model,
         Box::new(env),
         AgentConfig {

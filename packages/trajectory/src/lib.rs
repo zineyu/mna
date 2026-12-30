@@ -1,102 +1,56 @@
-pub mod store;
+pub mod json;
+pub mod sqlite;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-use serde::Serialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use mini_nix_agent_model::{Message, ModelStats};
 
-pub use store::{
-    default_db_path, generate_session_id, LoadedTrajectory, SessionSummary, SqliteTrajectoryStore,
-};
+pub use json::{load_trajectory_json, save_trajectory};
+pub use sqlite::SqliteTrajectoryStore;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn save_trajectory<E: Serialize>(
-    path: &Path,
-    messages: &[Message],
-    model_stats: &ModelStats,
-    env_info: &E,
-    exit_status: &str,
-    result: &str,
-) -> Result<PathBuf> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory: {}", parent.display()))?;
-    }
-
-    let payload = json!({
-        "messages": messages,
-        "info": {
-            "version": VERSION,
-            "exit_status": exit_status,
-            "result": result,
-            "model_stats": model_stats,
-            "environment": env_info,
-        }
-    });
-
-    let serialized = serde_json::to_string_pretty(&payload).context("failed to serialize JSON")?;
-    std::fs::write(path, format!("{serialized}\n"))
-        .with_context(|| format!("failed to write trajectory file: {}", path.display()))?;
-
-    Ok(path.to_path_buf())
+pub fn generate_session_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("s-{millis}-{pid}-{seq}")
 }
 
-pub fn load_trajectory_json(path: &Path) -> Result<LoadedTrajectory> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read trajectory file: {}", path.display()))?;
-    let payload: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse trajectory JSON: {}", path.display()))?;
+pub fn default_db_path(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("trajectories.db")
+}
 
-    let messages: Vec<Message> = payload
-        .get("messages")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .context("failed to parse trajectory messages")?
-        .unwrap_or_default();
+#[derive(Debug, Clone)]
+pub struct LoadedTrajectory {
+    pub session_id: Option<String>,
+    pub task: String,
+    pub project_root: String,
+    pub messages: Vec<Message>,
+    pub model_stats: ModelStats,
+    pub environment: Value,
+    pub exit_status: String,
+    pub result: String,
+}
 
-    let info = payload.get("info").cloned().unwrap_or(Value::Null);
-    let model_stats: ModelStats = info
-        .get("model_stats")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .unwrap_or(None)
-        .unwrap_or_default();
-    let environment = info.get("environment").cloned().unwrap_or(Value::Null);
-    let project_root = environment
-        .get("project_root")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let exit_status = info
-        .get("exit_status")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
-    let result = info
-        .get("result")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let task = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
-
-    Ok(LoadedTrajectory {
-        session_id: None,
-        task,
-        project_root,
-        messages,
-        model_stats,
-        environment,
-        exit_status,
-        result,
-    })
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub task: String,
+    pub project_root: String,
+    pub exit_status: String,
+    pub model_name: String,
+    pub n_calls: usize,
+    pub cost: f64,
+    pub message_count: usize,
+    pub created_at: f64,
+    pub updated_at: f64,
 }

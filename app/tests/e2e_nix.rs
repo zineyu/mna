@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use mini_nix_agent::agent::{AgentConfig, DefaultAgent, ExitStatus};
+use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig};
 use mini_nix_agent::model::{DeterministicModel, DeterministicModelConfig};
 use tempfile::TempDir;
@@ -73,7 +73,7 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
         ..Default::default()
     }));
 
-    let mut agent = DefaultAgent::new(model, Box::new(nix_env), AgentConfig::default());
+    let mut agent = Agent::new(model, Box::new(nix_env), AgentConfig::default());
     let res = agent
         .run("Update your dedicated flake.nix and verify")
         .await
