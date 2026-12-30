@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 
 use clap::Parser;
-use mini_nix_agent::agent::{AgentEvent, ExitStatus};
 use mini_nix_agent::cli::{Cli, Commands};
-use mini_nix_agent::env::{EnvSnapshot, ExecOutput, OutputStream};
-use mini_nix_agent::model::{Message, ModelStats, Role, ToolCall};
-use mini_nix_agent::trajectory::LoadedTrajectory;
+use mini_nix_agent::core::{
+    EnvHealth, EnvSnapshot, Message, OutputStream, RuntimeEvent, SessionMetrics, SessionRecord,
+    SessionStatus, ToolCall, ToolResult,
+};
 use mini_nix_agent::tui::input::InputState;
 use mini_nix_agent::tui::state::{
     sanitize_terminal_text, RunPhase, TimelineEntry, TuiState, MAX_COMMAND_OUTPUT_LINES,
@@ -13,7 +13,7 @@ use mini_nix_agent::tui::state::{
 use mini_nix_agent::tui::ui;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use serde_json::{json, Value};
+use serde_json::json;
 
 fn fake_env_info() -> EnvSnapshot {
     EnvSnapshot {
@@ -134,6 +134,7 @@ fn sanitize_strips_ansi_and_control_characters() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn tui_state_applies_events_truncates_and_scrolls() {
     let mut state = TuiState::new(
         fake_env_info(),
@@ -143,21 +144,35 @@ fn tui_state_applies_events_truncates_and_scrolls() {
         3.0,
     );
     state.push_user_message("check files");
-    state.apply_agent_event(&AgentEvent::AssistantResponse("Let me check.".to_string()));
-    state.apply_agent_event(&AgentEvent::CommandStart("ls -la".to_string()));
-    state.apply_agent_event(&AgentEvent::OutputChunk {
+    state.apply_event(&RuntimeEvent::AssistantTextDelta("Let me ".to_string()));
+    state.apply_event(&RuntimeEvent::AssistantTextDelta("check.".to_string()));
+    state.apply_event(&RuntimeEvent::AssistantMessage {
+        content: "Let me check.".to_string(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+    });
+    assert!(matches!(&state.entries[1], TimelineEntry::Assistant(s) if s == "Let me check."));
+
+    state.apply_event(&RuntimeEvent::ToolCallStarted {
+        call_id: "c1".to_string(),
+        tool_name: "bash".to_string(),
+        arguments: json!({ "command": "ls -la" }),
+    });
+    state.apply_event(&RuntimeEvent::ToolOutputDelta {
+        call_id: "c1".to_string(),
         stream: OutputStream::Stdout,
         chunk: "\x1b[34mREADME.md\x1b[0m\n".to_string(),
     });
-    state.apply_agent_event(&AgentEvent::OutputChunk {
+    state.apply_event(&RuntimeEvent::ToolOutputDelta {
+        call_id: "c1".to_string(),
         stream: OutputStream::Stderr,
         chunk: "warn line".to_string(),
     });
-    state.apply_agent_event(&AgentEvent::CommandFinished(ExecOutput {
-        returncode: 0,
-        env_warning: Some("using LKG shell".to_string()),
-        ..Default::default()
-    }));
+    state.apply_event(&RuntimeEvent::ToolCallFinished {
+        call_id: "c1".to_string(),
+        tool_name: "bash".to_string(),
+        result: ToolResult::bash("", 0, Some("using LKG shell".to_string()), 0, 0),
+    });
 
     match &state.entries[2] {
         TimelineEntry::Command(cmd) => {
@@ -174,11 +189,17 @@ fn tui_state_applies_events_truncates_and_scrolls() {
         other => panic!("expected command entry, got {other:?}"),
     }
 
-    // Non-streamed command output is populated on CommandFinished.
-    state.apply_agent_event(&AgentEvent::CommandStart("echo hi".to_string()));
-    state.apply_agent_event(&AgentEvent::CommandFinished(ExecOutput::from_combined(
-        "hi\n", 0,
-    )));
+    // Non-streamed command output is populated on ToolCallFinished.
+    state.apply_event(&RuntimeEvent::ToolCallStarted {
+        call_id: "c2".to_string(),
+        tool_name: "bash".to_string(),
+        arguments: json!({ "command": "echo hi" }),
+    });
+    state.apply_event(&RuntimeEvent::ToolCallFinished {
+        call_id: "c2".to_string(),
+        tool_name: "bash".to_string(),
+        result: ToolResult::bash("hi\n", 0, None, 0, 0),
+    });
     match state.entries.last().unwrap() {
         TimelineEntry::Command(cmd) => {
             assert!(!cmd.streamed);
@@ -189,12 +210,17 @@ fn tui_state_applies_events_truncates_and_scrolls() {
     }
 
     // Truncation keeps at most MAX_COMMAND_OUTPUT_LINES lines.
-    state.apply_agent_event(&AgentEvent::CommandStart("seq big".to_string()));
+    state.apply_event(&RuntimeEvent::ToolCallStarted {
+        call_id: "c3".to_string(),
+        tool_name: "bash".to_string(),
+        arguments: json!({ "command": "seq big" }),
+    });
     let mut big = String::new();
     for i in 0..(MAX_COMMAND_OUTPUT_LINES + 50) {
         let _ = writeln!(big, "line-{i}");
     }
-    state.apply_agent_event(&AgentEvent::OutputChunk {
+    state.apply_event(&RuntimeEvent::ToolOutputDelta {
+        call_id: "c3".to_string(),
         stream: OutputStream::Stdout,
         chunk: big,
     });
@@ -207,19 +233,23 @@ fn tui_state_applies_events_truncates_and_scrolls() {
         other => panic!("expected command entry, got {other:?}"),
     }
 
-    state.apply_agent_event(&AgentEvent::EnvBuildFailed("syntax error".to_string()));
-    state.apply_agent_event(&AgentEvent::ModelStatsUpdated(ModelStats {
+    state.apply_event(&RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded {
+        source: mini_nix_agent::core::FlakeSource::Agent,
+        flake_path: "/x".to_string(),
+        error: "syntax error".to_string(),
+    }));
+    state.apply_event(&RuntimeEvent::MetricsUpdated(SessionMetrics {
         provider: "openai".to_string(),
         model_name: "gpt-4o".to_string(),
         n_calls: 2,
         prompt_tokens: 100,
         cached_tokens: 20,
         completion_tokens: 30,
-        cost: 0.0125,
+        cost_usd: 0.0125,
     }));
-    state.apply_agent_event(&AgentEvent::Finished {
-        exit_status: ExitStatus::Submitted,
-        result: "all good".to_string(),
+    state.apply_event(&RuntimeEvent::TurnFinished {
+        status: SessionStatus::Submitted,
+        summary: "all good".to_string(),
     });
     assert_eq!(state.stats.n_calls, 2);
 
@@ -245,54 +275,48 @@ fn tui_state_applies_events_truncates_and_scrolls() {
 }
 
 #[test]
-fn tui_state_load_resumed_replays_history() {
-    let loaded = LoadedTrajectory {
-        session_id: Some("s-123".to_string()),
+fn tui_state_load_resumed_replays_structured_tool_results() {
+    let record = SessionRecord {
+        id: "s-123".to_string(),
         task: "fix bug".to_string(),
         project_root: "/workspace/my-repo".to_string(),
-        messages: vec![
-            Message::text(Role::System, "system prompt", 0.0),
-            Message::text(Role::User, "fix bug", 1.0),
-            Message {
-                role: Role::Assistant,
-                content: "Running tests.".to_string(),
-                timestamp: 2.0,
-                tool_calls: vec![ToolCall {
-                    id: "tc1".to_string(),
-                    name: "bash".to_string(),
-                    arguments: json!({ "command": "cargo test" }),
-                    thought_signatures: None,
-                }],
-                tool_call_id: None,
-                tool_name: None,
-                reasoning_content: None,
-                thought_signatures: Vec::new(),
-                extra: serde_json::Map::new(),
-            },
-            Message {
-                role: Role::Tool,
-                content: "<returncode>0</returncode>\n<output>ok</output>".to_string(),
-                timestamp: 3.0,
-                tool_calls: Vec::new(),
-                tool_call_id: Some("tc1".to_string()),
-                tool_name: Some("bash".to_string()),
-                reasoning_content: None,
-                thought_signatures: Vec::new(),
-                extra: serde_json::Map::new(),
-            },
-        ],
-        model_stats: ModelStats {
+        status: SessionStatus::LimitsExceeded,
+        summary: String::new(),
+        metrics: SessionMetrics {
             provider: "openai".to_string(),
             model_name: "gpt-4o".to_string(),
             n_calls: 1,
             prompt_tokens: 50,
             cached_tokens: 0,
             completion_tokens: 10,
-            cost: 0.005,
+            cost_usd: 0.005,
         },
-        environment: Value::Null,
-        exit_status: "LimitsExceeded".to_string(),
-        result: String::new(),
+        env: fake_env_info(),
+        messages: vec![
+            Message::system("system prompt", 0.0),
+            Message::user("fix bug", 1.0),
+            Message::assistant(
+                "Running tests.",
+                None,
+                Vec::new(),
+                vec![ToolCall {
+                    id: "tc1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: json!({ "command": "cargo test" }),
+                    thought_signatures: None,
+                }],
+                None,
+                2.0,
+            ),
+            Message::tool(
+                "tc1",
+                "bash",
+                ToolResult::bash("ok\n", 0, Some("fallback active".to_string()), 0, 0),
+                3.0,
+            ),
+        ],
+        created_at: 0.0,
+        updated_at: 3.0,
     };
 
     let mut state = TuiState::new(
@@ -302,7 +326,7 @@ fn tui_state_load_resumed_replays_history() {
         30,
         3.0,
     );
-    state.load_resumed(&loaded);
+    state.load_resumed(&record);
 
     assert_eq!(state.session_id.as_deref(), Some("s-123"));
     assert_eq!(state.stats.n_calls, 1);
@@ -313,6 +337,8 @@ fn tui_state_load_resumed_replays_history() {
             assert_eq!(cmd.command, "cargo test");
             assert!(cmd.finished);
             assert_eq!(cmd.returncode, Some(0));
+            assert_eq!(cmd.env_warning.as_deref(), Some("fallback active"));
+            assert_eq!(cmd.lines[0].text, "ok");
         }
         other => panic!("expected command entry, got {other:?}"),
     }
@@ -329,7 +355,6 @@ fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
         3.0,
     );
 
-    // Idle empty state.
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| ui::render(f, &mut state)).unwrap();
     let idle_text = buffer_text(&term);
@@ -337,14 +362,20 @@ fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
     assert!(idle_text.contains("IDLE"));
     assert!(idle_text.contains("Ready."));
 
-    // Running state with streaming command output.
     state.phase = RunPhase::Running;
     state.push_user_message("run checks");
-    state.apply_agent_event(&AgentEvent::AssistantResponse(
-        "Checking repo...".to_string(),
-    ));
-    state.apply_agent_event(&AgentEvent::CommandStart("echo hello".to_string()));
-    state.apply_agent_event(&AgentEvent::OutputChunk {
+    state.apply_event(&RuntimeEvent::AssistantMessage {
+        content: "Checking repo...".to_string(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+    });
+    state.apply_event(&RuntimeEvent::ToolCallStarted {
+        call_id: "c1".to_string(),
+        tool_name: "bash".to_string(),
+        arguments: json!({ "command": "echo hello" }),
+    });
+    state.apply_event(&RuntimeEvent::ToolOutputDelta {
+        call_id: "c1".to_string(),
         stream: OutputStream::Stdout,
         chunk: "hello world\n".to_string(),
     });
@@ -353,17 +384,16 @@ fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
     assert!(running_text.contains("RUNNING"));
     assert!(running_text.contains("hello world"));
 
-    // Collapsed output.
     state.toggle_collapse_outputs();
     term.draw(|f| ui::render(f, &mut state)).unwrap();
     let collapsed_text = buffer_text(&term);
     assert!(collapsed_text.contains("[COLLAPSED]"));
     assert!(collapsed_text.contains("hidden"));
 
-    // Scrolled state.
     state.toggle_collapse_outputs();
     for i in 0..40 {
-        state.apply_agent_event(&AgentEvent::OutputChunk {
+        state.apply_event(&RuntimeEvent::ToolOutputDelta {
+            call_id: "c1".to_string(),
             stream: OutputStream::Stdout,
             chunk: format!("scroll-line-{i}\n"),
         });
@@ -374,15 +404,16 @@ fn tui_renders_all_phases_at_normal_and_narrow_sizes() {
     let scrolled_text = buffer_text(&term);
     assert!(scrolled_text.contains("[SCROLL - End to follow]"));
 
-    // Finished state on narrow terminal.
-    state.apply_agent_event(&AgentEvent::CommandFinished(ExecOutput::from_combined(
-        "", 0,
-    )));
-    state.apply_agent_event(&AgentEvent::Finished {
-        exit_status: ExitStatus::Submitted,
-        result: "done".to_string(),
+    state.apply_event(&RuntimeEvent::ToolCallFinished {
+        call_id: "c1".to_string(),
+        tool_name: "bash".to_string(),
+        result: ToolResult::bash("", 0, None, 0, 0),
     });
-    state.phase = RunPhase::Finished(ExitStatus::Submitted);
+    state.apply_event(&RuntimeEvent::TurnFinished {
+        status: SessionStatus::Submitted,
+        summary: "done".to_string(),
+    });
+    state.phase = RunPhase::Finished(SessionStatus::Submitted);
     let mut narrow = Terminal::new(TestBackend::new(40, 12)).unwrap();
     narrow.draw(|f| ui::render(f, &mut state)).unwrap();
     let narrow_text = buffer_text(&narrow);

@@ -950,4 +950,8 @@ impl Environment for NixEnvironment {
         }
         snap
     }
+
+    fn default_timeout_secs(&self) -> u64 {
+        self.config.timeout
+    }
 }

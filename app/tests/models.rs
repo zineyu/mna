@@ -2,7 +2,10 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use mini_nix_agent::model::{create_model, Message, ModelConfig, Role, ToolCall, ToolDefinition};
+use mini_nix_agent::core::{
+    CancellationToken, CostRates, Message, ToolCall, ToolDefinition, ToolResult,
+};
+use mini_nix_agent::model::{create_model, ModelConfig, ModelDelta, ModelRequest};
 use serde_json::{json, Value};
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {
@@ -40,14 +43,16 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn spawn_mock_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
+fn spawn_mock_server_with_type(
+    responses: Vec<(u16, &'static str, String)>,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}");
 
     let handle = thread::spawn(move || {
         let mut recorded = Vec::new();
-        for (status, body) in responses {
+        for (status, content_type, body) in responses {
             let (mut stream, _) = listener.accept().unwrap();
             let req = read_http_request(&mut stream);
             recorded.push(req);
@@ -57,7 +62,7 @@ fn spawn_mock_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHand
                 _ => "Error",
             };
             let reply = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(reply.as_bytes()).unwrap();
@@ -67,6 +72,15 @@ fn spawn_mock_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHand
     });
 
     (url, handle)
+}
+
+fn spawn_mock_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
+    spawn_mock_server_with_type(
+        responses
+            .into_iter()
+            .map(|(status, body)| (status, "application/json", body))
+            .collect(),
+    )
 }
 
 #[tokio::test]
@@ -80,26 +94,24 @@ async fn openai_compatible_model_and_retry() {
         ),
     ]);
 
-    let mut model = create_model(ModelConfig {
+    let model = create_model(ModelConfig {
         provider: "openai".to_string(),
         model_name: "gpt-4o".to_string(),
         base_url: Some(format!("{base_url}/v1")),
         api_key: Some("test-key".to_string()),
-        input_cost_per_million: 2.0,
-        output_cost_per_million: 10.0,
         max_retries: 2,
+        prompt_caching: false,
         ..Default::default()
     })
     .unwrap();
 
+    let messages = [Message::system("sys", 1.0), Message::user("hello", 2.0)];
+    let req = ModelRequest {
+        messages: &messages,
+        tools: &[],
+    };
     let res = model
-        .query(
-            &[
-                Message::text(Role::System, "sys", 1.0),
-                Message::text(Role::User, "hello", 2.0),
-            ],
-            &[],
-        )
+        .generate(&req, None, CancellationToken::new())
         .await
         .unwrap();
 
@@ -120,11 +132,67 @@ async fn openai_compatible_model_and_retry() {
 
     assert_eq!(res.content, "```bash\necho hi\n```");
     assert_eq!(res.tool_calls, Vec::new());
-    let stats = model.stats();
-    assert_eq!(stats.n_calls, 1);
-    assert_eq!(stats.prompt_tokens, 1000);
-    assert_eq!(stats.completion_tokens, 500);
-    assert!((stats.cost - 0.007).abs() < 1e-9);
+    assert_eq!(res.usage.prompt_tokens, 1000);
+    assert_eq!(res.usage.completion_tokens, 500);
+    let rates = CostRates {
+        input_per_million: 2.0,
+        cached_input_per_million: None,
+        output_per_million: 10.0,
+    };
+    assert!((rates.compute(res.usage) - 0.007).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn openai_streaming_emits_deltas_and_returns_response() {
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo!\"}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let (base_url, handle) = spawn_mock_server_with_type(vec![(200, "text/event-stream", sse)]);
+
+    let model = create_model(ModelConfig {
+        provider: "openai".to_string(),
+        model_name: "gpt-4o".to_string(),
+        base_url: Some(format!("{base_url}/v1")),
+        api_key: Some("stream-key".to_string()),
+        streaming: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let messages = [Message::user("say hi", 1.0)];
+    let req = ModelRequest {
+        messages: &messages,
+        tools: &[],
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let resp = model
+        .generate(&req, Some(&tx), CancellationToken::new())
+        .await
+        .unwrap();
+    drop(tx);
+
+    let mut deltas = Vec::new();
+    while let Some(d) = rx.recv().await {
+        deltas.push(d);
+    }
+    let _ = handle.join().unwrap();
+
+    assert_eq!(resp.content, "Hello!");
+    assert_eq!(resp.usage.prompt_tokens, 12);
+    assert_eq!(resp.usage.completion_tokens, 4);
+    assert!(deltas.contains(&ModelDelta::RequestStarted { attempt: 1 }));
+    let streamed_text: String = deltas
+        .into_iter()
+        .filter_map(|d| match d {
+            ModelDelta::Text(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text, "Hello!");
 }
 
 #[tokio::test]
@@ -135,25 +203,26 @@ async fn anthropic_model_parsing_and_system_split() {
             .to_string(),
     )]);
 
-    let mut model = create_model(ModelConfig {
+    let model = create_model(ModelConfig {
         provider: "anthropic".to_string(),
         model_name: "claude-sonnet-4-20250514".to_string(),
         base_url: Some(base_url),
         api_key: Some("ant-key".to_string()),
-        input_cost_per_million: 3.0,
-        output_cost_per_million: 15.0,
+        prompt_caching: false,
         ..Default::default()
     })
     .unwrap();
 
+    let messages = [
+        Message::system("sys prompt", 1.0),
+        Message::user("do task", 2.0),
+    ];
+    let req = ModelRequest {
+        messages: &messages,
+        tools: &[],
+    };
     let res = model
-        .query(
-            &[
-                Message::text(Role::System, "sys prompt", 1.0),
-                Message::text(Role::User, "do task", 2.0),
-            ],
-            &[],
-        )
+        .generate(&req, None, CancellationToken::new())
         .await
         .unwrap();
 
@@ -174,7 +243,12 @@ async fn anthropic_model_parsing_and_system_split() {
 
     assert!(res.content.contains("Checking."));
     assert!(res.content.contains("```bash\npwd\n```"));
-    assert!((model.stats().cost - 0.0021).abs() < 1e-9);
+    let rates = CostRates {
+        input_per_million: 3.0,
+        cached_input_per_million: None,
+        output_per_million: 15.0,
+    };
+    assert!((rates.compute(res.usage) - 0.0021).abs() < 1e-9);
 }
 
 #[tokio::test]
@@ -205,7 +279,7 @@ async fn openai_tool_calling_round_trip() {
         .to_string(),
     )]);
 
-    let mut model = create_model(ModelConfig {
+    let model = create_model(ModelConfig {
         provider: "openai".to_string(),
         model_name: "gpt-4o".to_string(),
         base_url: Some(format!("{base_url}/v1")),
@@ -224,47 +298,47 @@ async fn openai_tool_calling_round_trip() {
         }),
     }];
     let messages = vec![
-        Message::text(Role::User, "list files", 1.0),
-        Message {
-            role: Role::Assistant,
-            content: String::new(),
-            timestamp: 2.0,
-            tool_calls: vec![ToolCall {
+        Message::user("list files", 1.0),
+        Message::assistant(
+            "",
+            None,
+            Vec::new(),
+            vec![ToolCall {
                 id: "prev_1".to_string(),
                 name: "bash".to_string(),
                 arguments: json!({ "command": "pwd" }),
                 thought_signatures: None,
             }],
-            tool_call_id: None,
-            tool_name: None,
-            reasoning_content: None,
-            thought_signatures: Vec::new(),
-            extra: serde_json::Map::default(),
-        },
-        Message {
-            role: Role::Tool,
-            content: "/workspace\n".to_string(),
-            timestamp: 3.0,
-            tool_calls: Vec::new(),
-            tool_call_id: Some("prev_1".to_string()),
-            tool_name: Some("bash".to_string()),
-            reasoning_content: None,
-            thought_signatures: Vec::new(),
-            extra: serde_json::Map::default(),
-        },
+            None,
+            2.0,
+        ),
+        Message::tool(
+            "prev_1",
+            "bash",
+            ToolResult::bash("/workspace\n", 0, None, 0, 0),
+            3.0,
+        ),
     ];
 
-    let resp = model.query(&messages, &tools).await.unwrap();
+    let req = ModelRequest {
+        messages: &messages,
+        tools: &tools,
+    };
+    let resp = model
+        .generate(&req, None, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(resp.tool_calls.len(), 1);
     assert_eq!(resp.tool_calls[0].id, "call_123");
     assert_eq!(resp.tool_calls[0].name, "bash");
     assert_eq!(resp.tool_calls[0].arguments["command"], "ls -la");
-    assert_eq!(model.stats().cached_tokens, 80);
+    assert_eq!(resp.usage.cached_tokens, 80);
 
-    let req = handle.join().unwrap();
-    let body: Value = serde_json::from_str(req[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let req_raw = handle.join().unwrap();
+    let body: Value = serde_json::from_str(req_raw[0].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["tools"].as_array().unwrap().len(), 1);
     assert_eq!(body["tools"][0]["function"]["name"], "bash");
+    assert!(body["tools"][0].get("cache_control").is_none());
     assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "prev_1");
     assert_eq!(body["messages"][2]["role"], "tool");
     assert_eq!(body["messages"][2]["tool_call_id"], "prev_1");
@@ -292,15 +366,12 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
         .to_string(),
     )]);
 
-    let mut model = create_model(ModelConfig {
+    let model = create_model(ModelConfig {
         provider: "anthropic".to_string(),
         model_name: "claude-sonnet-4-20250514".to_string(),
         base_url: Some(base_url),
         api_key: Some("k".to_string()),
         prompt_caching: true,
-        input_cost_per_million: 3.0,
-        cached_input_cost_per_million: Some(0.3),
-        output_cost_per_million: 15.0,
         ..Default::default()
     })
     .unwrap();
@@ -314,14 +385,16 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
             "required": ["summary"]
         }),
     }];
+    let messages = [
+        Message::system("stable system prompt", 1.0),
+        Message::user("finish it", 2.0),
+    ];
+    let req = ModelRequest {
+        messages: &messages,
+        tools: &tools,
+    };
     let resp = model
-        .query(
-            &[
-                Message::text(Role::System, "stable system prompt", 1.0),
-                Message::text(Role::User, "finish it", 2.0),
-            ],
-            &tools,
-        )
+        .generate(&req, None, CancellationToken::new())
         .await
         .unwrap();
 
@@ -330,8 +403,8 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
     assert_eq!(resp.tool_calls[0].name, "submit");
     assert_eq!(resp.tool_calls[0].arguments["summary"], "all done");
 
-    let req = handle.join().unwrap();
-    let body: Value = serde_json::from_str(req[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let req_raw = handle.join().unwrap();
+    let body: Value = serde_json::from_str(req_raw[0].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(
         body["tools"][0].get("cache_control"),
         Some(&json!({"type": "ephemeral"})),
@@ -350,9 +423,13 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
         Some(&json!({"type": "ephemeral"})),
         "last message should have cache_control breakpoint: {body}"
     );
-    assert_eq!(model.stats().cached_tokens, 400);
-    // genai normalizes Anthropic prompt_tokens = input_tokens (500) + cache_read (400) = 900.
-    assert!((model.stats().cost - 0.00222).abs() < 1e-9);
+    assert_eq!(resp.usage.cached_tokens, 400);
+    let rates = CostRates {
+        input_per_million: 3.0,
+        cached_input_per_million: Some(0.3),
+        output_per_million: 15.0,
+    };
+    assert!((rates.compute(resp.usage) - 0.00222).abs() < 1e-9);
 }
 
 #[tokio::test]
@@ -362,7 +439,7 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
         r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
             .to_string(),
     )]);
-    let mut openai = create_model(ModelConfig {
+    let openai = create_model(ModelConfig {
         provider: "openai".to_string(),
         model_name: "gpt-4o".to_string(),
         base_url: Some(format!("{openai_url}/v1")),
@@ -370,8 +447,13 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
         ..Default::default()
     })
     .unwrap();
+    let msg = [Message::user("hi", 1.0)];
+    let req = ModelRequest {
+        messages: &msg,
+        tools: &[],
+    };
     openai
-        .query(&[Message::text(Role::User, "hi", 1.0)], &[])
+        .generate(&req, None, CancellationToken::new())
         .await
         .unwrap();
     let openai_req = openai_handle.join().unwrap();
@@ -387,7 +469,7 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
         r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":5}}"#
             .to_string(),
     )]);
-    let mut ant = create_model(ModelConfig {
+    let ant = create_model(ModelConfig {
         provider: "anthropic".to_string(),
         model_name: "claude-sonnet-4-20250514".to_string(),
         base_url: Some(format!("{ant_url}/v1")),
@@ -395,7 +477,7 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
         ..Default::default()
     })
     .unwrap();
-    ant.query(&[Message::text(Role::User, "hi", 1.0)], &[])
+    ant.generate(&req, None, CancellationToken::new())
         .await
         .unwrap();
     let ant_req = ant_handle.join().unwrap();
@@ -414,7 +496,7 @@ fn provider_inference_from_model_name() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(claude.stats().provider, "anthropic");
+    assert_eq!(claude.descriptor().provider, "anthropic");
 
     let gpt = create_model(ModelConfig {
         provider: String::new(),
@@ -422,7 +504,7 @@ fn provider_inference_from_model_name() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(gpt.stats().provider, "openai");
+    assert_eq!(gpt.descriptor().provider, "openai");
 }
 
 #[test]
@@ -433,7 +515,7 @@ fn provider_inference_handles_gemini_deepseek_ollama() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(gemini.stats().provider, "gemini");
+    assert_eq!(gemini.descriptor().provider, "gemini");
 
     let deepseek = create_model(ModelConfig {
         provider: String::new(),
@@ -441,7 +523,7 @@ fn provider_inference_handles_gemini_deepseek_ollama() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(deepseek.stats().provider, "deepseek");
+    assert_eq!(deepseek.descriptor().provider, "deepseek");
 
     let ollama = create_model(ModelConfig {
         provider: String::new(),
@@ -449,5 +531,5 @@ fn provider_inference_handles_gemini_deepseek_ollama() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(ollama.stats().provider, "ollama");
+    assert_eq!(ollama.descriptor().provider, "ollama");
 }

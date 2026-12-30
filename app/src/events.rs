@@ -1,79 +1,84 @@
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
 
 use owo_colors::OwoColorize;
+use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::agent::AgentEvent;
-use crate::env::OutputStream;
-use crate::trajectory::SqliteTrajectoryStore;
+use crate::core::{EnvHealth, OutputStream, RuntimeEvent, ToolMetadata};
 
-pub struct EventConsumer {
+pub struct CliEventRenderer {
     interactive: bool,
-    trajectory: Option<(Arc<Mutex<SqliteTrajectoryStore>>, String)>,
 }
 
-impl EventConsumer {
-    pub fn new(
-        interactive: bool,
-        trajectory: Option<(Arc<Mutex<SqliteTrajectoryStore>>, String)>,
-    ) -> Self {
-        Self {
-            interactive,
-            trajectory,
-        }
+impl CliEventRenderer {
+    pub fn new(interactive: bool) -> Self {
+        Self { interactive }
     }
 
-    pub async fn run(self, mut rx: UnboundedReceiver<AgentEvent>) {
-        let mut streamed = false;
+    pub async fn run(self, mut rx: UnboundedReceiver<RuntimeEvent>) {
+        let mut assistant_streamed = false;
+        let mut tool_streamed = false;
+
         while let Some(event) = rx.recv().await {
-            if self.interactive {
-                handle_cli(&event, &mut streamed);
+            if !self.interactive {
+                continue;
             }
-            if let Some((store, session_id)) = &self.trajectory {
-                persist_trajectory_event(&event, store, session_id);
-            }
+            handle_event(&event, &mut assistant_streamed, &mut tool_streamed);
         }
     }
 }
 
-pub(crate) fn persist_trajectory_event(
-    event: &AgentEvent,
-    store: &Arc<Mutex<SqliteTrajectoryStore>>,
-    session_id: &str,
-) {
+#[allow(clippy::too_many_lines)]
+fn handle_event(event: &RuntimeEvent, assistant_streamed: &mut bool, tool_streamed: &mut bool) {
     match event {
-        AgentEvent::MessageRecorded { seq, message } => {
-            if let Ok(store) = store.lock() {
-                if let Err(err) = store.append_message(session_id, *seq, message) {
-                    eprintln!("warning: failed to persist message {seq}: {err:#}");
-                }
+        RuntimeEvent::AssistantTextDelta(chunk) => {
+            if !*assistant_streamed {
+                println!("{}", "--- Agent ---".cyan().bold());
+                *assistant_streamed = true;
+            }
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(chunk.as_bytes());
+            let _ = out.flush();
+        }
+        RuntimeEvent::AssistantMessage { content, .. } => {
+            let did_stream = std::mem::replace(assistant_streamed, false);
+            if did_stream {
+                println!();
+            } else if !content.is_empty() {
+                println!("{}", "--- Agent ---".cyan().bold());
+                println!("{content}");
             }
         }
-        AgentEvent::ModelStatsUpdated(stats) => {
-            if let Ok(store) = store.lock() {
-                if let Err(err) = store.update_stats(session_id, stats) {
-                    eprintln!("warning: failed to persist model stats: {err:#}");
-                }
+        RuntimeEvent::ModelRetrying {
+            attempt,
+            delay_ms,
+            reason,
+        } => {
+            println!(
+                "{}",
+                format!("(retrying model request attempt {attempt} in {delay_ms}ms: {reason})")
+                    .yellow()
+            );
+        }
+        RuntimeEvent::ToolCallStarted {
+            tool_name,
+            arguments,
+            ..
+        } => {
+            *tool_streamed = false;
+            if tool_name == "bash" {
+                let cmd = arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let first_line = cmd.lines().next().unwrap_or(cmd);
+                println!("{}", format!("--- $ {first_line} ---").dimmed());
+            } else {
+                println!("{}", format!("--- tool: {tool_name} ---").dimmed());
             }
         }
-        _ => {}
-    }
-}
-
-fn handle_cli(event: &AgentEvent, streamed: &mut bool) {
-    match event {
-        AgentEvent::AssistantResponse(content) => {
-            println!("{}", "--- Agent ---".cyan().bold());
-            println!("{content}");
-        }
-        AgentEvent::CommandStart(cmd) => {
-            *streamed = false;
-            let first_line = cmd.lines().next().unwrap_or(cmd);
-            println!("{}", format!("--- $ {first_line} ---").dimmed());
-        }
-        AgentEvent::OutputChunk { stream, chunk } => {
-            *streamed = true;
+        RuntimeEvent::ToolOutputDelta { stream, chunk, .. } => {
+            *tool_streamed = true;
             match stream {
                 OutputStream::Stdout => {
                     let mut out = io::stdout().lock();
@@ -87,33 +92,47 @@ fn handle_cli(event: &AgentEvent, streamed: &mut bool) {
                 }
             }
         }
-        AgentEvent::CommandFinished(output) => {
-            let did_stream = std::mem::replace(streamed, false);
-            if let Some(warning) = &output.env_warning {
-                println!("{} {}", "Warning:".yellow().bold(), warning);
-            }
-            if !did_stream {
-                let combined = output.combined_output();
-                let body = combined.trim_end();
-                if body.is_empty() {
-                    println!("{}", "<no output>".dimmed());
-                } else {
-                    println!("{body}");
+        RuntimeEvent::ToolCallFinished { result, .. } => {
+            let did_stream = std::mem::replace(tool_streamed, false);
+            if let ToolMetadata::Bash {
+                exit_code,
+                env_warning,
+                ..
+            } = &result.metadata
+            {
+                if let Some(warning) = env_warning {
+                    println!("{} {}", "Warning:".yellow().bold(), warning);
                 }
-            }
-            let footer = format!("--- Nix Shell (rc={}) ---", output.returncode);
-            if output.returncode == 0 {
-                println!("{}", footer.green().bold());
-            } else {
-                println!("{}", footer.red().bold());
+                if !did_stream {
+                    let body = result.output.trim_end();
+                    if body.is_empty() {
+                        println!("{}", "<no output>".dimmed());
+                    } else {
+                        println!("{body}");
+                    }
+                }
+                let footer = format!("--- Nix Shell (rc={exit_code}) ---");
+                if *exit_code == 0 {
+                    println!("{}", footer.green().bold());
+                } else {
+                    println!("{}", footer.red().bold());
+                }
+            } else if result.is_error && !result.output.is_empty() {
+                println!("{} {}", "Error:".red().bold(), result.output);
             }
         }
-        AgentEvent::EnvBuildFailed(err) => {
+        RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded { error, .. }) => {
             println!("{}", "--- Nix Environment Build Failed ---".red().bold());
-            println!("{err}");
+            println!("{error}");
         }
-        AgentEvent::MessageRecorded { .. }
-        | AgentEvent::ModelStatsUpdated(_)
-        | AgentEvent::Finished { .. } => {}
+        RuntimeEvent::Warning(msg) => {
+            println!("{} {}", "Warning:".yellow().bold(), msg);
+        }
+        RuntimeEvent::TurnStarted
+        | RuntimeEvent::ModelRequestStarted { .. }
+        | RuntimeEvent::AssistantReasoningDelta(_)
+        | RuntimeEvent::EnvHealthChanged(EnvHealth::Healthy | EnvHealth::Materializing)
+        | RuntimeEvent::MetricsUpdated(_)
+        | RuntimeEvent::TurnFinished { .. } => {}
     }
 }

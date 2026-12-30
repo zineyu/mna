@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -18,16 +18,16 @@ use ratatui::Terminal;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
-use crate::agent::{Agent, AgentEvent, AgentRunResult, ExitStatus};
+use crate::agent::{AgentEngine, ResumeTarget, SessionController, ToolRegistry, TurnOutcome};
 use crate::cli::TuiArgs;
-use crate::commands::{load_resume_target, resolve_db_path};
-use crate::core::CancellationToken;
-use crate::env::{EnvSnapshot, Environment, NixEnvironment};
-use crate::events::persist_trajectory_event;
-use crate::model::create_model;
-use crate::trajectory::{
-    generate_session_id, save_trajectory, LoadedTrajectory, SqliteTrajectoryStore,
+use crate::commands::resolve_db_path;
+use crate::core::{
+    default_cost_rates, CancellationToken, MemorySessionStore, RuntimeEvent, SessionStatus,
+    SessionStore,
 };
+use crate::env::{Environment, NixEnvironment};
+use crate::model::create_model;
+use crate::store::{export_session_json, import_session_json, SqliteStore};
 use crate::tui::state::{NoticeKind, RunPhase, TuiState};
 use crate::tui::ui;
 
@@ -106,81 +106,30 @@ fn spawn_input_reader() -> (
 }
 
 struct ActiveRun {
-    handle: JoinHandle<(Agent, Result<AgentRunResult>)>,
-    event_rx: UnboundedReceiver<AgentEvent>,
+    handle: JoinHandle<(SessionController, Result<TurnOutcome>)>,
+    event_rx: UnboundedReceiver<RuntimeEvent>,
     cancel: CancellationToken,
 }
 
 struct SessionCtx {
-    agent: Option<Agent>,
+    controller: Option<SessionController>,
     active: Option<ActiveRun>,
-    store: Option<Arc<Mutex<SqliteTrajectoryStore>>>,
-    session_id: Option<String>,
-    session_task: Option<String>,
-    has_run: bool,
-    last_exit_status: Option<String>,
-    env_info: EnvSnapshot,
     output_path: Option<PathBuf>,
 }
 
 impl SessionCtx {
-    fn ensure_session(&mut self, task: &str, state: &mut TuiState) -> Result<()> {
-        if self.session_task.is_none() && !task.is_empty() {
-            self.session_task = Some(task.to_string());
-        }
-        if self.session_id.is_some() {
-            return Ok(());
-        }
-        let Some(store_arc) = &self.store else {
-            return Ok(());
-        };
-        let sid = generate_session_id();
-        let guard = store_arc
-            .lock()
-            .map_err(|_| anyhow!("trajectory store mutex poisoned"))?;
-        guard.create_session(&sid, task, &self.env_info.project_root, &self.env_info)?;
-        self.session_id = Some(sid.clone());
-        state.session_id = Some(sid);
-        Ok(())
+    fn has_session(&self) -> bool {
+        self.controller
+            .as_ref()
+            .and_then(SessionController::session)
+            .is_some()
     }
 
-    fn import_resumed(&mut self, resumed: &LoadedTrajectory, state: &mut TuiState) -> Result<()> {
-        if let Some(agent) = self.agent.as_mut() {
-            agent.messages.clone_from(&resumed.messages);
-            agent.model.restore_stats(&resumed.model_stats);
-        }
-        self.session_task = Some(resumed.task.clone());
-        self.last_exit_status = Some(resumed.exit_status.clone());
-        self.has_run = !resumed.messages.is_empty();
-
-        if let Some(store_arc) = &self.store {
-            if let Some(sid) = &resumed.session_id {
-                self.session_id = Some(sid.clone());
-            } else {
-                let sid = generate_session_id();
-                let guard = store_arc
-                    .lock()
-                    .map_err(|_| anyhow!("trajectory store mutex poisoned"))?;
-                guard.create_session(
-                    &sid,
-                    &resumed.task,
-                    &self.env_info.project_root,
-                    &self.env_info,
-                )?;
-                for (seq, msg) in resumed.messages.iter().enumerate() {
-                    guard.append_message(&sid, seq, msg)?;
-                }
-                guard.update_stats(&sid, &resumed.model_stats)?;
-                self.session_id = Some(sid);
-            }
-        }
-
-        state.load_resumed(resumed);
-        state.session_id.clone_from(&self.session_id);
-        if resumed.exit_status == "Submitted" {
-            state.phase = RunPhase::Finished(ExitStatus::Submitted);
-        }
-        Ok(())
+    fn last_status(&self) -> Option<SessionStatus> {
+        self.controller
+            .as_ref()
+            .and_then(SessionController::session)
+            .map(|r| r.status)
     }
 
     fn start_turn(&mut self, prompt: Option<String>, state: &mut TuiState) -> Result<()> {
@@ -190,39 +139,20 @@ impl SessionCtx {
         if let Some(ref text) = prompt {
             state.push_user_message(text);
         }
-        let task_for_session = self
-            .session_task
-            .as_deref()
-            .or(prompt.as_deref())
-            .unwrap_or("")
-            .to_string();
-        self.ensure_session(&task_for_session, state)?;
 
-        let Some(mut agent) = self.agent.take() else {
-            return Err(anyhow!("agent instance is unavailable"));
+        let Some(mut controller) = self.controller.take() else {
+            return Err(anyhow!("session controller is unavailable"));
         };
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        agent = agent.with_events(event_tx).with_cancel(cancel.clone());
+        let cancel_clone = cancel.clone();
 
-        let handle = if self.has_run {
-            let task = self.session_task.clone().unwrap_or_default();
-            let messages = std::mem::take(&mut agent.messages);
-            let model_stats = agent.model.stats();
-            tokio::spawn(async move {
-                let outcome = agent
-                    .resume(&task, prompt.as_deref(), messages, &model_stats)
-                    .await;
-                (agent, outcome)
-            })
-        } else {
-            let task = prompt.unwrap_or_default();
-            self.has_run = true;
-            tokio::spawn(async move {
-                let outcome = agent.run(&task).await;
-                (agent, outcome)
-            })
-        };
+        let handle = tokio::spawn(async move {
+            let outcome = controller
+                .run_turn(prompt.as_deref(), Some(event_tx), cancel_clone)
+                .await;
+            (controller, outcome)
+        });
 
         self.active = Some(ActiveRun {
             handle,
@@ -235,83 +165,47 @@ impl SessionCtx {
         Ok(())
     }
 
-    fn handle_agent_event(&self, event: &AgentEvent, state: &mut TuiState) {
-        if let (Some(store), Some(sid)) = (&self.store, &self.session_id) {
-            persist_trajectory_event(event, store, sid);
-        }
-        state.apply_agent_event(event);
-    }
-
     fn finish_active(
         &mut self,
-        agent: Agent,
-        outcome: Result<AgentRunResult>,
+        controller: SessionController,
+        outcome: Result<TurnOutcome>,
         state: &mut TuiState,
     ) {
-        let model_stats = agent.model.stats();
-        state.stats = model_stats.clone();
-
+        if let Some(record) = controller.session() {
+            state.session_id = Some(record.id.clone());
+            state.stats = record.metrics.clone();
+        }
         match outcome {
             Ok(res) => {
-                self.last_exit_status = Some(res.exit_status.as_str().to_string());
-                if let (Some(store), Some(sid)) = (&self.store, &self.session_id) {
-                    if let Ok(guard) = store.lock() {
-                        let _ = guard.finish_session(
-                            sid,
-                            res.exit_status.as_str(),
-                            &res.result,
-                            &model_stats,
-                        );
-                    }
-                }
-                state.phase = RunPhase::Finished(res.exit_status);
+                state.phase = RunPhase::Finished(res.status);
             }
             Err(err) => {
                 let msg = format!("{err:#}");
-                self.last_exit_status = Some(ExitStatus::Error.as_str().to_string());
-                if let (Some(store), Some(sid)) = (&self.store, &self.session_id) {
-                    if let Ok(guard) = store.lock() {
-                        let _ = guard.finish_session(
-                            sid,
-                            ExitStatus::Error.as_str(),
-                            &msg,
-                            &model_stats,
-                        );
-                    }
-                }
                 state.push_notice(NoticeKind::Error, format!("Agent error: {msg}"));
-                state.phase = RunPhase::Finished(ExitStatus::Error);
+                state.phase = RunPhase::Finished(SessionStatus::Error);
             }
         }
-
         state.status_hint = None;
-        self.agent = Some(agent);
+        self.controller = Some(controller);
     }
 
-    fn export_trajectory_if_requested(&self) {
+    fn export_session_if_requested(&self) {
         let Some(out_path) = &self.output_path else {
             return;
         };
-        let Some(agent) = &self.agent else {
+        let Some(record) = self
+            .controller
+            .as_ref()
+            .and_then(SessionController::session)
+        else {
             return;
         };
-        if agent.messages.is_empty() {
+        if record.messages.is_empty() {
             return;
         }
-        let status = self
-            .last_exit_status
-            .as_deref()
-            .unwrap_or(ExitStatus::UserExited.as_str());
-        match save_trajectory(
-            out_path,
-            &agent.messages,
-            &agent.model.stats(),
-            &self.env_info,
-            status,
-            "",
-        ) {
-            Ok(saved) => eprintln!("Saved trajectory to {}", saved.display()),
-            Err(err) => eprintln!("warning: failed to save trajectory: {err:#}"),
+        match export_session_json(out_path, record) {
+            Ok(saved) => eprintln!("Saved session to {}", saved.display()),
+            Err(err) => eprintln!("warning: failed to export session: {err:#}"),
         }
     }
 }
@@ -330,62 +224,56 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
     let env_impl = NixEnvironment::new(common.nix.to_config());
     env_impl.ensure_and_resolve(None)?;
     let env_info = env_impl.env_snapshot();
+    let env: Arc<dyn Environment> = Arc::new(env_impl);
 
-    let store = if common.no_db {
-        None
+    let store: Arc<dyn SessionStore> = if common.no_db {
+        Arc::new(MemorySessionStore::new())
     } else {
         let db_path = resolve_db_path(common.db.clone(), common.nix.agent_dir.as_deref());
-        Some(Arc::new(Mutex::new(SqliteTrajectoryStore::open(&db_path)?)))
-    };
-
-    let resumed = match common.resume.as_deref() {
-        Some(target) => Some(load_resume_target(
-            target,
-            store.as_ref(),
-            &env_info.project_root,
-        )?),
-        None => None,
+        Arc::new(SqliteStore::open(&db_path)?)
     };
 
     let mut state = TuiState::new(
-        env_info.clone(),
+        env_info,
         model_cfg.model_name.clone(),
         model_cfg.provider.clone(),
-        agent_cfg.step_limit,
-        agent_cfg.cost_limit,
+        agent_cfg.turn_budget.max_steps,
+        agent_cfg.session_budget.max_cost_usd.unwrap_or(0.0),
     );
 
-    if common.cost_limit > 0.0
-        && common.input_cost_per_million == 0.0
-        && common.output_cost_per_million == 0.0
+    if agent_cfg.session_budget.max_cost_usd.is_some()
+        && agent_cfg.cost_rates.is_none()
+        && default_cost_rates(&model_cfg.model_name).is_none()
     {
         state.push_notice(
             NoticeKind::Warning,
             format!(
-                "--cost-limit is ${:.2} but token costs are 0; pass --input-cost-per-million/--output-cost-per-million to enforce cost limits",
-                common.cost_limit
+                "--cost-limit is ${:.2} but model '{}' has no default pricing; pass --input-cost-per-million/--output-cost-per-million to enforce cost limits",
+                common.cost_limit, model_cfg.model_name
             ),
         );
     }
 
     let model = create_model(model_cfg)?;
-    let agent = Agent::new(model, Box::new(env_impl), agent_cfg);
+    let engine = AgentEngine::new(model, env, ToolRegistry::with_builtins(), agent_cfg);
+    let mut controller = SessionController::new(engine, store);
+
+    if let Some(target_raw) = common.resume.as_deref() {
+        let target = ResumeTarget::parse(target_raw);
+        let record = controller
+            .load_resumed(&target, import_session_json)
+            .await?;
+        state.load_resumed(record);
+        if record.status == SessionStatus::Submitted {
+            state.phase = RunPhase::Finished(SessionStatus::Submitted);
+        }
+    }
 
     let mut ctx = SessionCtx {
-        agent: Some(agent),
+        controller: Some(controller),
         active: None,
-        store,
-        session_id: None,
-        session_task: None,
-        has_run: false,
-        last_exit_status: None,
-        env_info,
         output_path: common.output.clone(),
     };
-
-    if let Some(r) = &resumed {
-        ctx.import_resumed(r, &mut state)?;
-    }
 
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -403,7 +291,7 @@ pub async fn execute(args: TuiArgs) -> Result<i32> {
     let _ = input_thread.join();
     drop(guard);
 
-    ctx.export_trajectory_if_requested();
+    ctx.export_session_if_requested();
     loop_result?;
     Ok(0)
 }
@@ -443,7 +331,7 @@ async fn run_event_loop(
                     Some(handle) => handle.await,
                     None => std::future::pending().await,
                 }
-            } => LoopEvent::Join(join_res),
+            } => LoopEvent::Join(Box::new(join_res)),
             () = async {
                 if is_busy {
                     spinner.tick().await;
@@ -461,21 +349,21 @@ async fn run_event_loop(
             LoopEvent::Term(Some(ev)) => handle_terminal_event(ev, ctx, state),
             LoopEvent::Term(None) => true,
             LoopEvent::AgentEv(Some(ev)) => {
-                ctx.handle_agent_event(&ev, state);
+                state.apply_event(&ev);
                 false
             }
             LoopEvent::AgentEv(None) => false,
             LoopEvent::Join(join_res) => {
                 if let Some(mut active) = ctx.active.take() {
                     while let Ok(ev) = active.event_rx.try_recv() {
-                        ctx.handle_agent_event(&ev, state);
+                        state.apply_event(&ev);
                     }
                 }
-                match join_res {
-                    Ok((agent, outcome)) => ctx.finish_active(agent, outcome, state),
+                match *join_res {
+                    Ok((controller, outcome)) => ctx.finish_active(controller, outcome, state),
                     Err(err) => {
                         state.push_notice(NoticeKind::Error, format!("Agent task failed: {err}"));
-                        state.phase = RunPhase::Finished(ExitStatus::Error);
+                        state.phase = RunPhase::Finished(SessionStatus::Error);
                     }
                 }
                 false
@@ -485,8 +373,13 @@ async fn run_event_loop(
                 false
             }
             LoopEvent::Sigterm => {
-                if let Some(active) = &ctx.active {
+                if let Some(mut active) = ctx.active.take() {
                     active.cancel.cancel();
+                    if let Ok(Ok((controller, outcome))) =
+                        tokio::time::timeout(Duration::from_secs(2), &mut active.handle).await
+                    {
+                        ctx.finish_active(controller, outcome, state);
+                    }
                 }
                 true
             }
@@ -502,8 +395,8 @@ async fn run_event_loop(
 
 enum LoopEvent {
     Term(Option<Event>),
-    AgentEv(Option<AgentEvent>),
-    Join(Result<(Agent, Result<AgentRunResult>), tokio::task::JoinError>),
+    AgentEv(Option<RuntimeEvent>),
+    Join(Box<Result<(SessionController, Result<TurnOutcome>), tokio::task::JoinError>>),
     Tick,
     Sigterm,
 }
@@ -709,7 +602,7 @@ fn handle_slash_command(cmd: &str, ctx: &mut SessionCtx, state: &mut TuiState) -
                     state.stats.prompt_tokens,
                     state.stats.cached_tokens,
                     state.stats.completion_tokens,
-                    state.stats.cost,
+                    state.stats.cost_usd,
                     state.env_info.project_root,
                     state.env_info.agent_flake_nix,
                     proj_flake,
@@ -727,15 +620,15 @@ fn handle_slash_command(cmd: &str, ctx: &mut SessionCtx, state: &mut TuiState) -
             );
         }
         "/continue" => {
-            if !ctx.has_run {
+            if !ctx.has_session() {
                 state.push_notice(
                     NoticeKind::Info,
                     "No existing session to continue. Enter a task first.",
                 );
-            } else if ctx.last_exit_status.as_deref() == Some("Submitted") {
+            } else if ctx.last_status() == Some(SessionStatus::Submitted) {
                 state.push_notice(
                     NoticeKind::Info,
-                    "Session is already Submitted. Type a follow-up message to continue.",
+                    "Session is already submitted. Type a follow-up message to continue.",
                 );
             } else if let Err(err) = ctx.start_turn(None, state) {
                 state.push_notice(NoticeKind::Error, format!("Failed to continue: {err:#}"));

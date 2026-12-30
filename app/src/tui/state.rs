@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::agent::{AgentEvent, ExitStatus};
-use crate::env::{EnvSnapshot, ExecOutput, OutputStream};
-use crate::model::{ModelStats, Role};
-use crate::trajectory::LoadedTrajectory;
+use crate::core::{
+    EnvHealth, EnvSnapshot, Message, OutputStream, RuntimeEvent, SessionMetrics, SessionRecord,
+    SessionStatus, ToolMetadata, ToolResult,
+};
 use crate::tui::input::InputState;
 
 pub const MAX_COMMAND_OUTPUT_LINES: usize = 2000;
@@ -62,7 +62,7 @@ pub enum RunPhase {
     Idle,
     Running,
     Cancelling,
-    Finished(ExitStatus),
+    Finished(SessionStatus),
 }
 
 impl RunPhase {
@@ -73,12 +73,12 @@ impl RunPhase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle => "IDLE",
-            Self::Running => "RUNNING",
+            Self::Running | Self::Finished(SessionStatus::Running) => "RUNNING",
             Self::Cancelling => "CANCELLING",
-            Self::Finished(ExitStatus::Submitted) => "SUBMITTED",
-            Self::Finished(ExitStatus::LimitsExceeded) => "LIMITS",
-            Self::Finished(ExitStatus::UserExited) => "CANCELLED",
-            Self::Finished(ExitStatus::Error) => "ERROR",
+            Self::Finished(SessionStatus::Submitted) => "SUBMITTED",
+            Self::Finished(SessionStatus::LimitsExceeded) => "LIMITS",
+            Self::Finished(SessionStatus::Cancelled) => "CANCELLED",
+            Self::Finished(SessionStatus::Error) => "ERROR",
         }
     }
 }
@@ -98,6 +98,7 @@ pub struct OutputLine {
 
 #[derive(Debug, Clone)]
 pub struct CommandEntry {
+    pub call_id: Option<String>,
     pub command: String,
     pub lines: Vec<OutputLine>,
     pub partial: Option<OutputLine>,
@@ -109,8 +110,9 @@ pub struct CommandEntry {
 }
 
 impl CommandEntry {
-    pub fn new(command: impl Into<String>) -> Self {
+    pub fn new(call_id: Option<String>, command: impl Into<String>) -> Self {
         Self {
+            call_id,
             command: sanitize_terminal_text(&command.into()),
             lines: Vec::new(),
             partial: None,
@@ -164,17 +166,25 @@ impl CommandEntry {
         }
     }
 
-    pub fn finish(&mut self, output: &ExecOutput) {
+    pub fn finish(&mut self, result: &ToolResult) {
         let did_stream = self.streamed;
         self.finished = true;
-        self.returncode = Some(output.returncode);
-        self.env_warning = output.env_warning.as_deref().map(sanitize_terminal_text);
-
-        if !did_stream {
-            let combined = output.combined_output();
-            if !combined.is_empty() {
-                self.append_chunk(OutputStream::Stdout, &combined);
+        match &result.metadata {
+            ToolMetadata::Bash {
+                exit_code,
+                env_warning,
+                ..
+            } => {
+                self.returncode = Some(*exit_code);
+                self.env_warning = env_warning.as_deref().map(sanitize_terminal_text);
             }
+            _ => {
+                self.returncode = Some(i32::from(result.is_error));
+            }
+        }
+
+        if !did_stream && !result.output.is_empty() {
+            self.append_chunk(OutputStream::Stdout, &result.output);
         }
         self.flush_partial();
     }
@@ -197,17 +207,23 @@ impl CommandEntry {
 
 #[derive(Debug, Clone)]
 pub enum TimelineEntry {
-    Notice { kind: NoticeKind, text: String },
+    Notice {
+        kind: NoticeKind,
+        text: String,
+    },
     User(String),
     Assistant(String),
     Command(CommandEntry),
     EnvError(String),
-    Finished { status: ExitStatus, result: String },
+    Finished {
+        status: SessionStatus,
+        result: String,
+    },
 }
 
 pub struct TuiState {
     pub env_info: EnvSnapshot,
-    pub stats: ModelStats,
+    pub stats: SessionMetrics,
     pub step_limit: usize,
     pub cost_limit: f64,
     pub session_id: Option<String>,
@@ -221,6 +237,7 @@ pub struct TuiState {
     pub collapse_outputs: bool,
     pub spinner_idx: usize,
     pub status_hint: Option<String>,
+    assistant_streaming: bool,
 }
 
 impl TuiState {
@@ -233,7 +250,7 @@ impl TuiState {
     ) -> Self {
         Self {
             env_info,
-            stats: ModelStats {
+            stats: SessionMetrics {
                 provider,
                 model_name,
                 ..Default::default()
@@ -251,6 +268,7 @@ impl TuiState {
             collapse_outputs: false,
             spinner_idx: 0,
             status_hint: None,
+            assistant_streaming: false,
         }
     }
 
@@ -266,67 +284,132 @@ impl TuiState {
             .push(TimelineEntry::User(sanitize_terminal_text(&text.into())));
     }
 
-    pub fn apply_agent_event(&mut self, event: &AgentEvent) {
+    fn find_command_mut(&mut self, call_id: &str) -> Option<&mut CommandEntry> {
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            TimelineEntry::Command(cmd) if cmd.call_id.as_deref() == Some(call_id) => Some(cmd),
+            _ => None,
+        })
+    }
+
+    pub fn apply_event(&mut self, event: &RuntimeEvent) {
         match event {
-            AgentEvent::AssistantResponse(content) => {
-                self.entries
-                    .push(TimelineEntry::Assistant(sanitize_terminal_text(content)));
+            RuntimeEvent::AssistantTextDelta(chunk) => {
+                let cleaned = sanitize_terminal_text(chunk);
+                if cleaned.is_empty() {
+                    return;
+                }
+                if self.assistant_streaming {
+                    if let Some(TimelineEntry::Assistant(buf)) = self.entries.last_mut() {
+                        buf.push_str(&cleaned);
+                        return;
+                    }
+                }
+                self.assistant_streaming = true;
+                self.entries.push(TimelineEntry::Assistant(cleaned));
             }
-            AgentEvent::CommandStart(cmd) => {
-                self.entries
-                    .push(TimelineEntry::Command(CommandEntry::new(cmd)));
+            RuntimeEvent::AssistantMessage {
+                content,
+                tool_calls,
+                ..
+            } => {
+                let was_streaming = std::mem::replace(&mut self.assistant_streaming, false);
+                if !was_streaming && (!content.is_empty() || tool_calls.is_empty()) {
+                    self.entries
+                        .push(TimelineEntry::Assistant(sanitize_terminal_text(content)));
+                }
             }
-            AgentEvent::OutputChunk { stream, chunk } => {
-                if let Some(TimelineEntry::Command(cmd)) = self.entries.last_mut() {
+            RuntimeEvent::ModelRetrying {
+                attempt,
+                delay_ms,
+                reason,
+            } => {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    format!("Retrying model (attempt {attempt}, {delay_ms}ms): {reason}"),
+                );
+            }
+            RuntimeEvent::ToolCallStarted {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                let label = if tool_name == "bash" {
+                    arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    format!("[{tool_name}] {arguments}")
+                };
+                self.entries.push(TimelineEntry::Command(CommandEntry::new(
+                    Some(call_id.clone()),
+                    label,
+                )));
+            }
+            RuntimeEvent::ToolOutputDelta {
+                call_id,
+                stream,
+                chunk,
+            } => {
+                if let Some(cmd) = self.find_command_mut(call_id) {
                     cmd.streamed = true;
                     cmd.append_chunk(*stream, chunk);
                 }
             }
-            AgentEvent::CommandFinished(output) => {
-                if let Some(TimelineEntry::Command(cmd)) = self.entries.last_mut() {
-                    cmd.finish(output);
+            RuntimeEvent::ToolCallFinished {
+                call_id, result, ..
+            } => {
+                if let Some(cmd) = self.find_command_mut(call_id) {
+                    cmd.finish(result);
                 }
             }
-            AgentEvent::EnvBuildFailed(err) => {
+            RuntimeEvent::EnvHealthChanged(EnvHealth::Degraded { error, .. }) => {
                 self.entries
-                    .push(TimelineEntry::EnvError(sanitize_terminal_text(err)));
+                    .push(TimelineEntry::EnvError(sanitize_terminal_text(error)));
             }
-            AgentEvent::ModelStatsUpdated(stats) => {
-                self.stats = stats.clone();
+            RuntimeEvent::MetricsUpdated(metrics) => {
+                self.stats = metrics.clone();
             }
-            AgentEvent::Finished {
-                exit_status,
-                result,
-            } => {
+            RuntimeEvent::Warning(msg) => {
+                self.push_notice(NoticeKind::Warning, msg);
+            }
+            RuntimeEvent::TurnFinished { status, summary } => {
+                self.assistant_streaming = false;
                 self.entries.push(TimelineEntry::Finished {
-                    status: *exit_status,
-                    result: sanitize_terminal_text(result),
+                    status: *status,
+                    result: sanitize_terminal_text(summary),
                 });
             }
-            AgentEvent::MessageRecorded { .. } => {}
+            RuntimeEvent::TurnStarted
+            | RuntimeEvent::ModelRequestStarted { .. }
+            | RuntimeEvent::AssistantReasoningDelta(_)
+            | RuntimeEvent::EnvHealthChanged(EnvHealth::Healthy | EnvHealth::Materializing) => {}
         }
     }
 
-    pub fn load_resumed(&mut self, loaded: &LoadedTrajectory) {
-        self.stats = loaded.model_stats.clone();
-        self.session_id.clone_from(&loaded.session_id);
+    pub fn load_resumed(&mut self, record: &SessionRecord) {
+        self.stats = record.metrics.clone();
+        self.session_id = Some(record.id.clone());
 
-        let mut pending_bash: HashMap<String, usize> = HashMap::new();
-        for msg in &loaded.messages {
-            match msg.role {
-                Role::System => {}
-                Role::User => {
+        let mut pending_calls: HashMap<String, usize> = HashMap::new();
+        for msg in &record.messages {
+            match msg {
+                Message::System { .. } => {}
+                Message::User { content, .. } => {
                     self.entries
-                        .push(TimelineEntry::User(sanitize_terminal_text(&msg.content)));
+                        .push(TimelineEntry::User(sanitize_terminal_text(content)));
                 }
-                Role::Assistant => {
-                    if !msg.content.is_empty() {
+                Message::Assistant {
+                    content,
+                    tool_calls,
+                    ..
+                } => {
+                    if !content.is_empty() {
                         self.entries
-                            .push(TimelineEntry::Assistant(sanitize_terminal_text(
-                                &msg.content,
-                            )));
+                            .push(TimelineEntry::Assistant(sanitize_terminal_text(content)));
                     }
-                    for tc in &msg.tool_calls {
+                    for tc in tool_calls {
                         if tc.name == "bash" {
                             let cmd = tc
                                 .arguments
@@ -334,23 +417,20 @@ impl TuiState {
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             let idx = self.entries.len();
-                            self.entries
-                                .push(TimelineEntry::Command(CommandEntry::new(cmd)));
-                            pending_bash.insert(tc.id.clone(), idx);
+                            self.entries.push(TimelineEntry::Command(CommandEntry::new(
+                                Some(tc.id.clone()),
+                                cmd,
+                            )));
+                            pending_calls.insert(tc.id.clone(), idx);
                         }
                     }
                 }
-                Role::Tool => {
-                    if let Some(call_id) = msg.tool_call_id.as_deref() {
-                        if let Some(idx) = pending_bash.remove(call_id) {
-                            if let Some(TimelineEntry::Command(entry)) = self.entries.get_mut(idx) {
-                                entry.finished = true;
-                                entry.returncode = parse_returncode_tag(&msg.content);
-                                if !msg.content.is_empty() {
-                                    entry.append_chunk(OutputStream::Stdout, &msg.content);
-                                    entry.flush_partial();
-                                }
-                            }
+                Message::Tool {
+                    call_id, result, ..
+                } => {
+                    if let Some(idx) = pending_calls.remove(call_id) {
+                        if let Some(TimelineEntry::Command(entry)) = self.entries.get_mut(idx) {
+                            entry.finish(result);
                         }
                     }
                 }
@@ -359,8 +439,7 @@ impl TuiState {
 
         let summary = format!(
             "Resumed session ({}, status: {}).",
-            loaded.session_id.as_deref().unwrap_or("file"),
-            loaded.exit_status
+            record.id, record.status
         );
         self.push_notice(NoticeKind::Info, summary);
     }
@@ -422,12 +501,4 @@ impl TuiState {
     pub fn spinner_frame(&self) -> &'static str {
         SPINNER_FRAMES[self.spinner_idx % SPINNER_FRAMES.len()]
     }
-}
-
-fn parse_returncode_tag(content: &str) -> Option<i32> {
-    let start_tag = "<returncode>";
-    let end_tag = "</returncode>";
-    let start = content.find(start_tag)? + start_tag.len();
-    let end = content[start..].find(end_tag)? + start;
-    content[start..end].trim().parse().ok()
 }

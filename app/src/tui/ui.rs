@@ -8,8 +8,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::agent::ExitStatus;
-use crate::env::OutputStream;
+use crate::core::{OutputStream, SessionStatus};
 use crate::tui::state::{CommandEntry, NoticeKind, RunPhase, TimelineEntry, TuiState};
 
 const MIN_INPUT_HEIGHT: u16 = 3;
@@ -53,9 +52,9 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.stats.n_calls.to_string()
     };
     let cost = if state.cost_limit > 0.0 {
-        format!("${:.4}/${:.2}", state.stats.cost, state.cost_limit)
+        format!("${:.4}/${:.2}", state.stats.cost_usd, state.cost_limit)
     } else {
-        format!("${:.4}", state.stats.cost)
+        format!("${:.4}", state.stats.cost_usd)
     };
     let session = state.session_id.as_deref().unwrap_or("new");
     let tokens = format!(
@@ -101,16 +100,21 @@ fn phase_badge(state: &TuiState) -> (String, Style) {
             format!("{} CANCELLING", state.spinner_frame()),
             base_style.fg(Color::Yellow),
         ),
-        RunPhase::Finished(ExitStatus::Submitted) => {
+        RunPhase::Finished(SessionStatus::Submitted) => {
             ("SUBMITTED".to_string(), base_style.fg(Color::Green))
         }
-        RunPhase::Finished(ExitStatus::LimitsExceeded) => {
+        RunPhase::Finished(SessionStatus::LimitsExceeded) => {
             ("LIMITS".to_string(), base_style.fg(Color::Yellow))
         }
-        RunPhase::Finished(ExitStatus::UserExited) => {
+        RunPhase::Finished(SessionStatus::Cancelled) => {
             ("CANCELLED".to_string(), base_style.fg(Color::Yellow))
         }
-        RunPhase::Finished(ExitStatus::Error) => ("ERROR".to_string(), base_style.fg(Color::Red)),
+        RunPhase::Finished(SessionStatus::Error) => {
+            ("ERROR".to_string(), base_style.fg(Color::Red))
+        }
+        RunPhase::Finished(SessionStatus::Running) => {
+            ("RUNNING".to_string(), base_style.fg(Color::Cyan))
+        }
     }
 }
 
@@ -192,9 +196,10 @@ fn build_timeline_lines(state: &TuiState) -> Vec<Line<'static>> {
             }
             TimelineEntry::Finished { status, result } => {
                 let color = match status {
-                    ExitStatus::Submitted => Color::Green,
-                    ExitStatus::LimitsExceeded | ExitStatus::UserExited => Color::Yellow,
-                    ExitStatus::Error => Color::Red,
+                    SessionStatus::Submitted => Color::Green,
+                    SessionStatus::LimitsExceeded | SessionStatus::Cancelled => Color::Yellow,
+                    SessionStatus::Error => Color::Red,
+                    SessionStatus::Running => Color::Cyan,
                 };
                 let header = format!("=== Finished ({}) ===", status.as_str());
                 let body = if result.is_empty() {

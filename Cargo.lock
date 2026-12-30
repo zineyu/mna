@@ -1593,12 +1593,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a64a92489e2744ce060c349162be1c5f33c6969234104dbd99ddb5feb08b8c15"
 
 [[package]]
-name = "memo-map"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5449c8c750f1a07ea702bbd212bd999fceece9b3d1508b17023b3e174583124b"
-
-[[package]]
 name = "memoffset"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1637,7 +1631,6 @@ dependencies = [
  "mini-nix-agent-env",
  "mini-nix-agent-model",
  "mini-nix-agent-store",
- "mini-nix-agent-trajectory",
  "owo-colors",
  "ratatui",
  "serde_json",
@@ -1655,7 +1648,6 @@ dependencies = [
  "mini-nix-agent-core",
  "mini-nix-agent-env",
  "mini-nix-agent-model",
- "minijinja",
  "serde",
  "serde_json",
  "tokio",
@@ -1697,10 +1689,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures-util",
  "genai",
+ "mini-nix-agent-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.27",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1715,27 +1711,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "mini-nix-agent-trajectory"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "mini-nix-agent-model",
- "rusqlite",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "minijinja"
-version = "2.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86886cf6dbf4e614b19c9a1eec9775f021869d7eadde0fc73921a81b90c9b4c9"
-dependencies = [
- "memo-map",
- "serde",
 ]
 
 [[package]]

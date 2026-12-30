@@ -15,7 +15,6 @@ crossterm = "0.29"
 futures-util = "0.3"
 genai = "0.7"
 libc = "0.2"
-minijinja = "2"
 owo-colors = "4"
 ratatui = { version = "0.30", features = ["crossterm_0_29"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -31,7 +30,6 @@ mini-nix-agent-store = { path = "packages/store" }
 mini-nix-agent-env = { path = "packages/env" }
 mini-nix-agent-model = { path = "packages/model" }
 mini-nix-agent-agent = { path = "packages/agent" }
-mini-nix-agent-trajectory = { path = "packages/trajectory" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

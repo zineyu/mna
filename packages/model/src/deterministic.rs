@@ -1,34 +1,42 @@
-use anyhow::{anyhow, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
 use async_trait::async_trait;
+use mini_nix_agent_core::{CancellationToken, Message, TokenUsage, ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{Message, Model, ModelResponse, ModelStats, ToolCall, ToolDefinition};
+use crate::{Model, ModelDelta, ModelDescriptor, ModelError, ModelRequest, ModelResponse};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeterministicStep {
     pub content: String,
     #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub usage: TokenUsage,
 }
 
 impl DeterministicStep {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            tool_calls: Vec::new(),
+            ..Default::default()
         }
     }
 
     pub fn tool_call(id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
         Self {
-            content: String::new(),
             tool_calls: vec![ToolCall {
                 id: id.into(),
                 name: name.into(),
                 arguments,
                 thought_signatures: None,
             }],
+            ..Default::default()
         }
     }
 
@@ -36,123 +44,113 @@ impl DeterministicStep {
         Self {
             content: content.into(),
             tool_calls,
+            ..Default::default()
         }
     }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeterministicModelConfig {
-    pub model_name: String,
-    #[serde(default)]
-    pub outputs: Vec<String>,
-    #[serde(default)]
-    pub steps: Vec<DeterministicStep>,
-    #[serde(default)]
-    pub cost_per_call: f64,
-}
+    #[must_use]
+    pub fn with_usage(mut self, usage: TokenUsage) -> Self {
+        self.usage = usage;
+        self
+    }
 
-impl Default for DeterministicModelConfig {
-    fn default() -> Self {
-        Self {
-            model_name: "deterministic".to_string(),
-            outputs: Vec::new(),
-            steps: Vec::new(),
-            cost_per_call: 0.0,
-        }
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning = Some(reasoning.into());
+        self
     }
 }
 
 pub struct DeterministicModel {
-    pub config: DeterministicModelConfig,
-    pub n_calls: usize,
-    pub cost: f64,
-    pub recorded_messages: Vec<Vec<Message>>,
-    pub recorded_tools: Vec<Vec<ToolDefinition>>,
+    descriptor: ModelDescriptor,
+    steps: Vec<DeterministicStep>,
+    call_idx: AtomicUsize,
+    recorded_messages: Mutex<Vec<Vec<Message>>>,
+    recorded_tools: Mutex<Vec<Vec<ToolDefinition>>>,
 }
 
 impl DeterministicModel {
-    pub fn new(config: DeterministicModelConfig) -> Self {
+    pub fn from_steps(steps: Vec<DeterministicStep>) -> Self {
         Self {
-            config,
-            n_calls: 0,
-            cost: 0.0,
-            recorded_messages: Vec::new(),
-            recorded_tools: Vec::new(),
+            descriptor: ModelDescriptor {
+                provider: "deterministic".to_string(),
+                model_name: "deterministic".to_string(),
+            },
+            steps,
+            call_idx: AtomicUsize::new(0),
+            recorded_messages: Mutex::new(Vec::new()),
+            recorded_tools: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn from_outputs(outputs: Vec<String>, cost_per_call: f64) -> Self {
-        Self::new(DeterministicModelConfig {
-            model_name: "deterministic".to_string(),
-            outputs,
-            steps: Vec::new(),
-            cost_per_call,
-        })
+    pub fn from_outputs(outputs: Vec<String>) -> Self {
+        Self::from_steps(outputs.into_iter().map(DeterministicStep::text).collect())
     }
 
-    pub fn from_steps(steps: Vec<DeterministicStep>, cost_per_call: f64) -> Self {
-        Self::new(DeterministicModelConfig {
-            model_name: "deterministic".to_string(),
-            outputs: Vec::new(),
-            steps,
-            cost_per_call,
-        })
+    pub fn call_count(&self) -> usize {
+        self.call_idx.load(Ordering::Relaxed)
+    }
+
+    pub fn recorded_messages(&self) -> Vec<Vec<Message>> {
+        self.recorded_messages
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn recorded_tools(&self) -> Vec<Vec<ToolDefinition>> {
+        self.recorded_tools
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 
 #[async_trait]
 impl Model for DeterministicModel {
-    async fn query(
-        &mut self,
-        messages: &[Message],
-        tools: &[ToolDefinition],
-    ) -> Result<ModelResponse> {
-        let step = if self.config.steps.is_empty() {
-            let content = self
-                .config
-                .outputs
-                .get(self.n_calls)
-                .cloned()
-                .ok_or_else(|| anyhow!("DeterministicModel ran out of scripted outputs"))?;
-            DeterministicStep::text(content)
-        } else {
-            self.config
-                .steps
-                .get(self.n_calls)
-                .cloned()
-                .ok_or_else(|| anyhow!("DeterministicModel ran out of scripted steps"))?
-        };
-        self.recorded_messages.push(messages.to_vec());
-        self.recorded_tools.push(tools.to_vec());
-        self.n_calls += 1;
-        self.cost += self.config.cost_per_call;
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
 
-        let mut extra = Map::new();
-        extra.insert("cost".into(), json!(self.config.cost_per_call));
-        extra.insert("model".into(), json!(self.config.model_name));
+    async fn generate(
+        &self,
+        request: &ModelRequest<'_>,
+        delta_tx: Option<&UnboundedSender<ModelDelta>>,
+        cancel: CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let idx = self.call_idx.fetch_add(1, Ordering::Relaxed);
+        let step = self
+            .steps
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| ModelError::Request("DeterministicModel ran out of steps".into()))?;
+
+        if let Ok(mut msgs) = self.recorded_messages.lock() {
+            msgs.push(request.messages.to_vec());
+        }
+        if let Ok(mut tools) = self.recorded_tools.lock() {
+            tools.push(request.tools.to_vec());
+        }
+
+        if let Some(tx) = delta_tx {
+            let _ = tx.send(ModelDelta::RequestStarted { attempt: 1 });
+            if let Some(reasoning) = &step.reasoning {
+                let _ = tx.send(ModelDelta::Reasoning(reasoning.clone()));
+            }
+            if !step.content.is_empty() {
+                let _ = tx.send(ModelDelta::Text(step.content.clone()));
+            }
+        }
+
         Ok(ModelResponse {
             content: step.content,
-            tool_calls: step.tool_calls,
-            reasoning_content: None,
+            reasoning: step.reasoning,
             thought_signatures: Vec::new(),
-            extra,
+            tool_calls: step.tool_calls,
+            usage: step.usage,
         })
-    }
-
-    fn stats(&self) -> ModelStats {
-        ModelStats {
-            provider: "deterministic".to_string(),
-            model_name: self.config.model_name.clone(),
-            n_calls: self.n_calls,
-            prompt_tokens: 0,
-            cached_tokens: 0,
-            completion_tokens: 0,
-            cost: self.cost,
-        }
-    }
-
-    fn restore_stats(&mut self, stats: &ModelStats) {
-        self.n_calls = stats.n_calls;
-        self.cost = stats.cost;
     }
 }

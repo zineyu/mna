@@ -61,4 +61,8 @@ pub trait Environment: Send + Sync {
     ) -> Result<ExecOutput, ExecError>;
 
     fn env_snapshot(&self) -> EnvSnapshot;
+
+    fn default_timeout_secs(&self) -> u64 {
+        60
+    }
 }

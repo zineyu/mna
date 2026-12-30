@@ -1,6 +1,8 @@
 use std::process::Command;
+use std::sync::Arc;
 
-use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
+use mini_nix_agent::agent::{AgentConfig, AgentEngine, SessionController, ToolRegistry};
+use mini_nix_agent::core::{CancellationToken, MemorySessionStore, Message, SessionStatus};
 use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig, AGENT_FLAKE_DIR_NAME};
 use mini_nix_agent::model::{DeterministicModel, DeterministicStep};
 use serde_json::json;
@@ -62,58 +64,70 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
         .ends_with(format!("{AGENT_FLAKE_DIR_NAME}/flake.nix")));
     let flake_path_str = resolved.agent_flake_nix.display().to_string();
 
-    let model = Box::new(DeterministicModel::from_steps(
-        vec![
-            DeterministicStep::tool_call(
-                "c1",
-                "bash",
-                json!({ "command": "echo \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\"" }),
-            ),
-            DeterministicStep::tool_call(
-                "c2",
-                "bash",
-                json!({
-                    "command": format!(
-                        "python3 -c \"from pathlib import Path; p=Path('{flake_path_str}'); p.write_text(p.read_text().replace('PAGER = \\\"cat\\\";', 'PAGER = \\\"cat\\\";\\n            AGENT_EDITED_VAR = \\\"updated_on_the_fly\\\";', 1))\""
-                    )
-                }),
-            ),
-            DeterministicStep::tool_call(
-                "c3",
-                "bash",
-                json!({ "command": "echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"" }),
-            ),
-            DeterministicStep::tool_call(
-                "c4",
-                "submit",
-                json!({ "summary": "updated and verified" }),
-            ),
-        ],
-        0.0,
-    ));
+    let model = Arc::new(DeterministicModel::from_steps(vec![
+        DeterministicStep::tool_call(
+            "c1",
+            "bash",
+            json!({ "command": "echo \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\"" }),
+        ),
+        DeterministicStep::tool_call(
+            "c2",
+            "bash",
+            json!({
+                "command": format!(
+                    "python3 -c \"from pathlib import Path; p=Path('{flake_path_str}'); p.write_text(p.read_text().replace('PAGER = \\\"cat\\\";', 'PAGER = \\\"cat\\\";\\n            AGENT_EDITED_VAR = \\\"updated_on_the_fly\\\";', 1))\""
+                )
+            }),
+        ),
+        DeterministicStep::tool_call(
+            "c3",
+            "bash",
+            json!({ "command": "echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"" }),
+        ),
+        DeterministicStep::tool_call("c4", "submit", json!({ "summary": "updated and verified" })),
+    ]));
 
-    let mut agent = Agent::new(model, Box::new(nix_env), AgentConfig::default());
-    let res = agent
-        .run("Update your dedicated flake.nix and verify")
+    let store = Arc::new(MemorySessionStore::new());
+    let engine = AgentEngine::new(
+        model,
+        Arc::new(nix_env),
+        ToolRegistry::with_builtins(),
+        AgentConfig::default(),
+    );
+    let mut ctrl = SessionController::new(engine, store);
+    let res = ctrl
+        .run_turn(
+            Some("Update your dedicated flake.nix and verify"),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .unwrap_or_else(|err| {
             let flake_now = std::fs::read_to_string(&resolved.agent_flake_nix).unwrap_or_default();
             panic!(
-                "agent run failed: {err}\nflake.nix:\n{flake_now}\nmessages:\n{:#?}",
-                agent.messages
+                "agent run failed: {err}\nflake.nix:\n{flake_now}\nsession:\n{:#?}",
+                ctrl.session()
             );
         });
 
-    assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert!(agent.messages[0].content.contains(&flake_path_str));
-    assert!(agent.messages[0]
-        .content
-        .contains("allowed to inspect and edit"));
-    assert!(agent.messages[3]
-        .content
+    assert_eq!(res.status, SessionStatus::Submitted);
+    let msgs = &ctrl.session().unwrap().messages;
+    let Message::System { content: sys, .. } = &msgs[0] else {
+        panic!("expected system message");
+    };
+    assert!(sys.contains(&flake_path_str));
+    assert!(sys.contains("allowed to inspect and edit"));
+    let Message::Tool { result: r1, .. } = &msgs[3] else {
+        panic!("expected tool message");
+    };
+    assert!(r1
+        .output
         .contains("BEFORE FLAKE=from_project_flake PAGER=cat"));
-    assert!(agent.messages[7]
-        .content
+    let Message::Tool { result: r3, .. } = &msgs[7] else {
+        panic!("expected tool message");
+    };
+    assert!(r3
+        .output
         .contains("AFTER FLAKE=from_project_flake EDITED=updated_on_the_fly"));
 
     let status = Command::new("git")

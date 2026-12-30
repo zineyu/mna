@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
-use crate::agent::AgentConfig;
+use crate::agent::{AgentConfig, ContextConfig, SessionBudget, TurnBudget};
+use crate::core::CostRates;
 use crate::env::NixEnvironmentConfig;
 use crate::model::ModelConfig;
 
@@ -138,24 +139,40 @@ pub struct CommonRunArgs {
 
 impl CommonRunArgs {
     pub(crate) fn to_model_config(&self) -> ModelConfig {
+        let cost_rates = (self.input_cost_per_million > 0.0 || self.output_cost_per_million > 0.0)
+            .then_some(CostRates {
+                input_per_million: self.input_cost_per_million,
+                cached_input_per_million: self.cached_input_cost_per_million,
+                output_per_million: self.output_cost_per_million,
+            });
         ModelConfig {
             provider: self.provider.clone(),
             model_name: self.model.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
-            input_cost_per_million: self.input_cost_per_million,
-            cached_input_cost_per_million: self.cached_input_cost_per_million,
-            output_cost_per_million: self.output_cost_per_million,
+            cost_rates,
             prompt_caching: !self.no_prompt_cache,
             ..Default::default()
         }
     }
 
     pub(crate) fn to_agent_config(&self) -> AgentConfig {
+        let cost_rates = (self.input_cost_per_million > 0.0 || self.output_cost_per_million > 0.0)
+            .then_some(CostRates {
+                input_per_million: self.input_cost_per_million,
+                cached_input_per_million: self.cached_input_cost_per_million,
+                output_per_million: self.output_cost_per_million,
+            });
         AgentConfig {
-            step_limit: self.step_limit,
-            cost_limit: self.cost_limit,
-            ..Default::default()
+            turn_budget: TurnBudget {
+                max_steps: self.step_limit,
+                wall_time_limit_secs: None,
+            },
+            session_budget: SessionBudget {
+                max_cost_usd: (self.cost_limit > 0.0).then_some(self.cost_limit),
+            },
+            context: ContextConfig::default(),
+            cost_rates,
         }
     }
 }
