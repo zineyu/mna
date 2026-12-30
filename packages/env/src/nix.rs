@@ -14,7 +14,6 @@ use crate::project_shell::{
     canonicalize_lossy, default_agent_dir, detect_project_root, ensure_project_flake_file,
     fingerprint_128_hex, project_cache_dir, project_flake_path, DEFAULT_FLAKE_NIX,
 };
-use crate::sandbox::{resolve_sandbox, SandboxMode, SandboxSpec};
 use crate::{EnvInfo, Environment};
 
 const MAX_DEV_ENV_BYTES: usize = 16 * 1024 * 1024;
@@ -79,8 +78,6 @@ pub struct NixEnvironmentConfig {
     pub disable_flake: bool,
     pub nixpkgs_flake: String,
     pub pure: bool,
-    pub sandbox: SandboxMode,
-    pub sandbox_allow_network: bool,
     pub keep_env: Vec<String>,
     pub scrub_env_patterns: Vec<String>,
     pub shell_binary: String,
@@ -103,8 +100,6 @@ impl Default for NixEnvironmentConfig {
             disable_flake: false,
             nixpkgs_flake: "nixpkgs".to_string(),
             pure: false,
-            sandbox: SandboxMode::None,
-            sandbox_allow_network: true,
             keep_env: default_keep_env(),
             scrub_env_patterns: default_scrub_patterns(),
             shell_binary: "bash".to_string(),
@@ -947,12 +942,11 @@ impl NixEnvironment {
     ) -> Result<ExecOutput, ExecError> {
         let host_env: BTreeMap<String, String> = std::env::vars().collect();
         let exec_env = self.build_host_env(&host_env, self.config.pure);
-        // Dedicated temp directory so sandboxing never exposes host /tmp.
         let hook_dir = tempfile::TempDir::new()?;
         let hook_log_path = hook_dir.path().join("hook.log");
         let pure_flag = if self.config.pure { "1" } else { "0" };
 
-        let inner_argv = vec![
+        let argv = vec![
             mat.bash_bin.to_string_lossy().into_owned(),
             "-c".to_string(),
             WRAPPER_SCRIPT.to_string(),
@@ -963,24 +957,6 @@ impl NixEnvironment {
             self.config.shell_binary.clone(),
             pure_flag.to_string(),
         ];
-
-        let sandbox = resolve_sandbox(self.config.sandbox)?;
-        let mut rw_paths = vec![hook_dir.path().to_path_buf()];
-        if let Some(agent_dir) = mat.resolved.agent_flake_nix.parent() {
-            rw_paths.push(agent_dir.to_path_buf());
-        }
-        let mut ro_paths = Vec::new();
-        if let Some(cache_dir) = mat.dev_env_script.parent() {
-            ro_paths.push(cache_dir.to_path_buf());
-        }
-        let spec = SandboxSpec {
-            project_root: mat.resolved.project_root.clone(),
-            exec_cwd: exec_cwd.to_path_buf(),
-            rw_paths,
-            ro_paths,
-            allow_network: self.config.sandbox_allow_network,
-        };
-        let argv = sandbox.wrap_command(&inner_argv, &spec)?;
 
         let mut out = run_process_group(
             &argv,
@@ -1015,7 +991,6 @@ impl NixEnvironment {
                 .devshell_attr
                 .unwrap_or_else(|| "default".to_string()),
             nix_pure: self.config.pure,
-            sandbox: self.config.sandbox.as_str().to_string(),
             env_type: "nix".to_string(),
             system,
             release,

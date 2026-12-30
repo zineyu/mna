@@ -2,13 +2,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use clap::Parser;
 use mini_nix_agent::agent::{
-    build_model_context, check_submission, ActionMode, ActionPolicy, AgentConfig, DefaultAgent,
-    ExitStatus, NoopEventSink, PolicyDecision,
+    build_model_context, check_submission, ActionMode, AgentConfig, DefaultAgent, ExitStatus,
+    HumanAction, HumanInput, NoopEventSink,
 };
-use mini_nix_agent::cli::{
-    run_cli, ActionModeArg, Cli, Commands, NixShellArgs, RunArgs, SandboxArg,
-};
+use mini_nix_agent::cli::{Cli, Commands};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
 use mini_nix_agent::model::{
     DeterministicModel, DeterministicModelConfig, DeterministicStep, Message, ToolCall,
@@ -63,7 +62,6 @@ impl Environment for FakeEnv {
             project_flake_uri: "git+file:///workspace".to_string(),
             devshell_attr: "default".to_string(),
             nix_pure: false,
-            sandbox: "none".to_string(),
             env_type: "nix".to_string(),
             system: "Linux".to_string(),
             release: "6.x".to_string(),
@@ -311,130 +309,73 @@ fn submission_ignores_stderr_and_hook_output() {
     assert!(check_submission(&marker_only_in_stderr).is_none());
 }
 
-struct ScriptedPolicy {
-    reviews: VecDeque<PolicyDecision>,
-    confirm_replies: VecDeque<Option<String>>,
+struct ScriptedHumanInput {
+    actions: VecDeque<Option<HumanAction>>,
 }
 
 #[async_trait]
-impl ActionPolicy for ScriptedPolicy {
-    async fn review_action(&mut self, action: &str) -> anyhow::Result<PolicyDecision> {
-        Ok(self
-            .reviews
-            .pop_front()
-            .unwrap_or_else(|| PolicyDecision::Execute(action.to_string())))
-    }
-
-    async fn confirm_submission(&mut self, _summary: &str) -> anyhow::Result<Option<String>> {
-        Ok(self.confirm_replies.pop_front().unwrap_or(None))
+impl HumanInput for ScriptedHumanInput {
+    async fn next_action(&mut self) -> anyhow::Result<Option<HumanAction>> {
+        Ok(self.actions.pop_front().unwrap_or(None))
     }
 }
 
 #[tokio::test]
-async fn agent_policy_skip_side_command_and_confirm_exit() {
-    let model = det_model(
-        vec![
-            "```bash\nrm -rf bad\n```",
-            "```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo draft\n```",
-            "```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo final\n```",
-        ],
-        0.0,
-    );
-    let (env, commands) = FakeEnv::new(vec![
-        Ok(ExecOutput::from_combined("side ok\n", 0)),
-        Ok(ExecOutput::from_combined(
-            "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\ndraft\n",
-            0,
-        )),
-        Ok(ExecOutput::from_combined(
-            "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nfinal\n",
-            0,
-        )),
-    ]);
-    let policy = ScriptedPolicy {
-        reviews: VecDeque::from([
-            PolicyDecision::Skip("Do not delete".to_string()),
-            PolicyDecision::RunSideCommand("pwd".to_string()),
-            PolicyDecision::Execute(
-                "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo draft".to_string(),
-            ),
-            PolicyDecision::Execute(
-                "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo final".to_string(),
-            ),
+async fn agent_human_input_executes_and_exits() {
+    let model = det_model(vec![], 0.0);
+    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("hi\n", 0))]);
+    let human = ScriptedHumanInput {
+        actions: VecDeque::from([
+            Some(HumanAction::Execute("echo hi".to_string())),
+            Some(HumanAction::Exit("Exited by user.".to_string())),
         ]),
-        confirm_replies: VecDeque::from([Some("Please double check".to_string()), None]),
     };
 
     let mut agent = DefaultAgent::with_hooks(
         model,
         Box::new(env),
         AgentConfig::default(),
-        Box::new(policy),
+        Box::new(human),
         Arc::new(NoopEventSink),
     );
-    let res = agent.run("Test policy").await.unwrap();
-    assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert!(res.result.contains("final"));
-    assert_eq!(
-        *commands.lock().unwrap(),
-        vec![
-            "pwd",
-            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo draft",
-            "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo final",
-        ]
-    );
-    assert!(agent.messages[3].content.contains("Do not delete"));
-    assert!(agent
-        .messages
-        .iter()
-        .any(|m| m.content == "Please double check"));
+    let res = agent.run("Test human input").await.unwrap();
+    assert_eq!(res.exit_status, ExitStatus::UserExited);
+    assert_eq!(res.result, "Exited by user.");
+    assert_eq!(*commands.lock().unwrap(), vec!["echo hi"]);
+    assert_eq!(agent.messages[2].extra["source"], "human");
 }
 
 #[tokio::test]
-async fn agent_native_tool_calling_bash_and_submit_with_confirm_followup() {
+async fn agent_native_tool_calling_bash_and_submit_directly() {
     let model = det_steps_model(
         vec![
             DeterministicStep::tool_call("c1", "bash", json!({ "command": "ls -la" })),
-            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "draft summary" })),
-            DeterministicStep::tool_call("c3", "bash", json!({ "command": "cargo test" })),
-            DeterministicStep::tool_call("c4", "submit", json!({ "summary": "verified summary" })),
+            DeterministicStep::tool_call("c2", "submit", json!({ "summary": "done summary" })),
         ],
         0.05,
     );
-    let (env, commands) = FakeEnv::new(vec![
-        Ok(ExecOutput::from_combined("README.md\n", 0)),
-        Ok(ExecOutput::from_combined("test result: ok.\n", 0)),
-    ]);
-    let policy = ScriptedPolicy {
-        reviews: VecDeque::new(),
-        confirm_replies: VecDeque::from([Some("Run tests before finishing".to_string()), None]),
-    };
+    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
 
-    let mut agent = DefaultAgent::with_hooks(
+    let mut agent = DefaultAgent::new(
         model,
         Box::new(env),
         AgentConfig {
             action_mode: ActionMode::Tools,
             ..Default::default()
         },
-        Box::new(policy),
-        Arc::new(NoopEventSink),
     );
     let res = agent.run("Solve with tools").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert_eq!(res.result, "verified summary");
-    assert_eq!(*commands.lock().unwrap(), vec!["ls -la", "cargo test"]);
+    assert_eq!(res.result, "done summary");
+    assert_eq!(*commands.lock().unwrap(), vec!["ls -la"]);
     assert!(agent
         .messages
         .iter()
         .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c1")));
-    assert!(agent.messages.iter().any(|m| m.role == "tool"
-        && m.tool_call_id.as_deref() == Some("c2")
-        && m.content.contains("Run tests")));
     assert!(agent
         .messages
         .iter()
-        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c4")));
+        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c2")));
 }
 
 #[tokio::test]
@@ -573,46 +514,23 @@ fn context_folding_folds_old_observations_and_preserves_recent_and_messages() {
     assert_eq!(folded[1].content, "task");
 }
 
-#[tokio::test]
-async fn cli_no_interactive_requires_yolo() {
-    let cli = Cli {
-        command: Commands::Run(Box::new(RunArgs {
-            task: Some("hi".to_string()),
-            model: "gpt-4o".to_string(),
-            provider: "deterministic".to_string(),
-            base_url: None,
-            api_key_env: None,
-            input_cost_per_million: 0.0,
-            output_cost_per_million: 0.0,
-            action_mode: ActionModeArg::Auto,
-            no_prompt_cache: false,
-            keep_recent_observations: 6,
-            step_limit: 5,
-            cost_limit: 1.0,
-            yolo: false,
-            human: false,
-            no_interactive: true,
-            db: None,
-            no_db: true,
-            resume: None,
-            output: None,
-            nix: NixShellArgs {
-                cwd: None,
-                agent_dir: None,
-                agent_flake: None,
-                flake: None,
-                devshell: None,
-                no_flake: true,
-                nixpkgs_flake: "nixpkgs".to_string(),
-                pure: false,
-                no_pure: false,
-                sandbox: SandboxArg::None,
-                sandbox_no_net: false,
-                timeout: 60,
-                env_build_timeout: 300,
-            },
-        })),
-    };
-    let err = run_cli(cli).await.unwrap_err();
-    assert!(err.to_string().contains("--no-interactive requires --yolo"));
+#[test]
+fn cli_allows_no_interactive_without_yolo_and_rejects_removed_flags() {
+    let parsed = Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--no-interactive"])
+        .expect("--no-interactive should parse without --yolo");
+    match parsed.command {
+        Commands::Run(args) => {
+            assert!(args.no_interactive);
+            assert_eq!(args.task.as_deref(), Some("hi"));
+        }
+        other => panic!("expected Run command, got {other:?}"),
+    }
+
+    assert!(Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--yolo"]).is_err());
+    assert!(
+        Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--sandbox", "bwrap"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["mini-nix-agent", "run", "-t", "hi", "--sandbox-no-net"]).is_err()
+    );
 }

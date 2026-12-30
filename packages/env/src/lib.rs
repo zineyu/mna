@@ -2,7 +2,6 @@ pub mod dev_env;
 pub mod nix;
 pub mod process;
 pub mod project_shell;
-pub mod sandbox;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -24,10 +23,6 @@ pub use project_shell::{
     project_cache_dir, project_flake_dir, project_flake_path, project_slug_and_hash,
     DEFAULT_FLAKE_NIX,
 };
-pub use sandbox::{
-    generate_seatbelt_profile, resolve_sandbox, BwrapSandbox, NoopSandbox, ProcessSandbox,
-    SandboxExecSandbox, SandboxMode, SandboxSpec,
-};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvInfo {
@@ -38,7 +33,6 @@ pub struct EnvInfo {
     pub project_flake_uri: String,
     pub devshell_attr: String,
     pub nix_pure: bool,
-    pub sandbox: String,
     pub env_type: String,
     pub system: String,
     pub release: String,

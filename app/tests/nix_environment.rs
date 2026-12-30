@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use mini_nix_agent::agent::check_submission;
 use mini_nix_agent::env::{
-    build_flake_shell_expr, ensure_project_flake_file, generate_seatbelt_profile, merge_dev_envs,
-    percent_encode_uri_path, project_flake_path, render_dev_env_script, resolve_sandbox,
-    run_process_group, BwrapSandbox, DevEnvJson, DevEnvVar, Environment, ExecError, NixEnvironment,
-    NixEnvironmentConfig, ProcessSandbox, SandboxMode, SandboxSpec, DEFAULT_FLAKE_NIX,
+    build_flake_shell_expr, ensure_project_flake_file, merge_dev_envs, percent_encode_uri_path,
+    project_flake_path, render_dev_env_script, run_process_group, DevEnvJson, DevEnvVar,
+    Environment, ExecError, NixEnvironment, NixEnvironmentConfig, DEFAULT_FLAKE_NIX,
 };
 use tempfile::TempDir;
 
@@ -345,73 +344,6 @@ fn render_dev_env_script_escapes_values_arrays_functions_and_skips_readonly() {
     assert!(script.contains("my_helper ()\n{\necho hi\n}"));
     assert!(!script.contains("UID='1000'"));
     assert!(script.contains("eval \"${shellHook:-}\""));
-}
-
-#[test]
-fn bwrap_sandbox_builds_expected_args_and_excludes_home() {
-    let proj = TempDir::new().unwrap();
-    let rw = TempDir::new().unwrap();
-    let ro = TempDir::new().unwrap();
-    let spec = SandboxSpec {
-        project_root: proj.path().to_path_buf(),
-        exec_cwd: proj.path().to_path_buf(),
-        rw_paths: vec![rw.path().to_path_buf()],
-        ro_paths: vec![ro.path().to_path_buf()],
-        allow_network: false,
-    };
-    let sandbox = BwrapSandbox::new(PathBuf::from("/usr/bin/bwrap"));
-    let wrapped = sandbox
-        .wrap_command(
-            &["bash".to_string(), "-c".to_string(), "ls".to_string()],
-            &spec,
-        )
-        .unwrap();
-
-    assert_eq!(wrapped[0], "/usr/bin/bwrap");
-    assert!(wrapped.contains(&"--unshare-net".to_string()));
-    assert!(wrapped.contains(&"--tmpfs".to_string()));
-    assert!(wrapped.contains(&proj.path().to_string_lossy().into_owned()));
-    assert!(wrapped.contains(&rw.path().to_string_lossy().into_owned()));
-    assert!(wrapped.contains(&ro.path().to_string_lossy().into_owned()));
-    if let Ok(home) = std::env::var("HOME") {
-        assert!(!wrapped.contains(&home), "HOME must not be bind-mounted");
-    }
-}
-
-#[test]
-fn seatbelt_sandbox_generates_profile_with_rw_ro_and_network_toggle() {
-    let spec_no_net = SandboxSpec {
-        project_root: PathBuf::from("/workspace/proj"),
-        exec_cwd: PathBuf::from("/workspace/proj"),
-        rw_paths: vec![PathBuf::from("/agent/dir")],
-        ro_paths: vec![PathBuf::from("/cache/dir")],
-        allow_network: false,
-    };
-    let p_no_net = generate_seatbelt_profile(&spec_no_net);
-    assert!(p_no_net.contains("(deny default)"));
-    assert!(p_no_net.contains("(allow file-read* file-write* (subpath \"/workspace/proj\"))"));
-    assert!(p_no_net.contains("(allow file-read* file-write* (subpath \"/agent/dir\"))"));
-    assert!(p_no_net.contains("(allow file-read* (subpath \"/cache/dir\"))"));
-    assert!(!p_no_net.contains("(allow network*)"));
-
-    let mut spec_net = spec_no_net;
-    spec_net.allow_network = true;
-    let p_net = generate_seatbelt_profile(&spec_net);
-    assert!(p_net.contains("(allow network*)"));
-}
-
-#[test]
-fn resolve_sandbox_auto_degrades_and_explicit_missing_errors() {
-    let none = resolve_sandbox(SandboxMode::None).unwrap();
-    assert_eq!(none.name(), "none");
-    let auto = resolve_sandbox(SandboxMode::Auto).unwrap();
-    assert!(matches!(auto.name(), "none" | "bwrap" | "sandbox-exec"));
-
-    #[cfg(target_os = "linux")]
-    {
-        let res = resolve_sandbox(SandboxMode::SandboxExec);
-        assert!(res.is_err());
-    }
 }
 
 #[test]

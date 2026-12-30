@@ -30,7 +30,6 @@ impl StaticEnv {
             project_flake_uri: "none".to_string(),
             devshell_attr: "default".to_string(),
             nix_pure: false,
-            sandbox: "none".to_string(),
             env_type: "nix".to_string(),
             system: "Linux".to_string(),
             release: "6.x".to_string(),
@@ -203,7 +202,7 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
             action_mode: ActionMode::Tools,
             ..Default::default()
         },
-        Box::new(mini_nix_agent::agent::YoloPolicy),
+        Box::new(mini_nix_agent::agent::NoopHumanInput),
         sink,
     );
 

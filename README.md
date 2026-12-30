@@ -67,7 +67,6 @@ mini-nix-agent run -t "Refactor cli.rs" --model claude-sonnet-4-20250514
 # 无头自动执行 + pure 隔离 + 自定义 agent 存储目录 + 保存 trajectory
 mini-nix-agent run \
   -t "Add needed tools to your flake.nix and run tests" \
-  --yolo \
   --pure \
   --agent-dir ~/.config/mini-nix-agent \
   -o run.traj.json

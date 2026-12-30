@@ -17,8 +17,8 @@ use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, ToolCall, 
 
 pub use context::build_model_context;
 pub use policy::{
-    ActionPolicy, AgentEvent, CompositeEventSink, EventSink, NoopEventSink, PolicyDecision,
-    YoloPolicy,
+    AgentEvent, CompositeEventSink, EventSink, HumanAction, HumanInput, NoopEventSink,
+    NoopHumanInput,
 };
 
 pub const SUBMISSION_MARKER: &str = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT";
@@ -39,10 +39,6 @@ fn default_max_output_chars() -> usize {
     12_000
 }
 
-fn default_confirm_exit() -> bool {
-    true
-}
-
 fn default_keep_recent_observations() -> usize {
     6
 }
@@ -59,8 +55,7 @@ fn default_fold_preview_chars() -> usize {
 #[serde(rename_all = "lowercase")]
 pub enum AgentMode {
     #[default]
-    Confirm,
-    Yolo,
+    Auto,
     Human,
 }
 
@@ -140,8 +135,6 @@ pub struct AgentConfig {
     pub fold_preview_chars: usize,
     #[serde(default)]
     pub mode: AgentMode,
-    #[serde(default = "default_confirm_exit")]
-    pub confirm_exit: bool,
 }
 
 impl Default for AgentConfig {
@@ -162,8 +155,7 @@ impl Default for AgentConfig {
             keep_recent_observations: default_keep_recent_observations(),
             fold_min_chars: default_fold_min_chars(),
             fold_preview_chars: default_fold_preview_chars(),
-            mode: AgentMode::Confirm,
-            confirm_exit: default_confirm_exit(),
+            mode: AgentMode::Auto,
         }
     }
 }
@@ -250,7 +242,7 @@ pub struct DefaultAgent {
     pub env: Box<dyn Environment>,
     pub config: AgentConfig,
     pub messages: Vec<Message>,
-    pub policy: Box<dyn ActionPolicy>,
+    pub human_input: Box<dyn HumanInput>,
     pub sink: Arc<dyn EventSink>,
     task: String,
     start_time: Option<Instant>,
@@ -263,7 +255,7 @@ impl DefaultAgent {
             model,
             env,
             config,
-            Box::new(YoloPolicy),
+            Box::new(NoopHumanInput),
             Arc::new(NoopEventSink),
         )
     }
@@ -272,7 +264,7 @@ impl DefaultAgent {
         model: Box<dyn Model>,
         env: Box<dyn Environment>,
         config: AgentConfig,
-        policy: Box<dyn ActionPolicy>,
+        human_input: Box<dyn HumanInput>,
         sink: Arc<dyn EventSink>,
     ) -> Self {
         let compiled = RegexBuilder::new(&config.action_regex)
@@ -285,7 +277,7 @@ impl DefaultAgent {
             env,
             config,
             messages: Vec::new(),
-            policy,
+            human_input,
             sink,
             task: String::new(),
             start_time: None,
@@ -585,35 +577,6 @@ impl DefaultAgent {
         Ok(resp)
     }
 
-    async fn run_side_command(&self, cmd: &str) {
-        match self.env.execute_streaming(cmd, None, None, None).await {
-            Ok(out) => self.sink.on_event(AgentEvent::SideCommandFinished(&out)),
-            Err(err) => self
-                .sink
-                .on_event(AgentEvent::SideCommandError(&err.to_string())),
-        }
-    }
-
-    async fn review_loop(&mut self, action: &str) -> Result<String, StepError> {
-        loop {
-            match self
-                .policy
-                .review_action(action)
-                .await
-                .map_err(StepError::Fatal)?
-            {
-                PolicyDecision::Execute(cmd) => return Ok(cmd),
-                PolicyDecision::RunSideCommand(cmd) => {
-                    self.run_side_command(&cmd).await;
-                }
-                PolicyDecision::Skip(msg) => return Err(StepError::NonTerminating(msg)),
-                PolicyDecision::Exit(msg) => {
-                    return Err(StepError::Terminating(ExitStatus::UserExited, msg));
-                }
-            }
-        }
-    }
-
     async fn handle_tool_calls(
         &mut self,
         calls: &[ToolCall],
@@ -644,24 +607,8 @@ impl DefaultAgent {
                     }
                 };
 
-                let approved = match self.review_loop(&command).await {
-                    Ok(cmd) => cmd,
-                    Err(StepError::NonTerminating(msg)) => {
-                        self.add_tool_message(&tc.id, &tc.name, msg);
-                        return Ok(None);
-                    }
-                    Err(StepError::Terminating(exit_status, msg)) => {
-                        self.add_tool_message(&tc.id, &tc.name, msg.clone());
-                        return Ok(Some(AgentRunResult {
-                            exit_status,
-                            result: msg,
-                        }));
-                    }
-                    Err(StepError::Fatal(err)) => return Err(StepError::Fatal(err)),
-                };
-
-                self.sink.on_event(AgentEvent::CommandStart(&approved));
-                let output = match self.execute_command(&approved).await {
+                self.sink.on_event(AgentEvent::CommandStart(&command));
+                let output = match self.execute_command(&command).await {
                     Ok(out) => out,
                     Err(StepError::NonTerminating(msg)) => {
                         self.add_tool_message(&tc.id, &tc.name, msg);
@@ -674,22 +621,10 @@ impl DefaultAgent {
                 self.add_tool_message(&tc.id, &tc.name, obs);
 
                 if let Some(summary) = check_submission(&output) {
-                    match self
-                        .policy
-                        .confirm_submission(&summary)
-                        .await
-                        .map_err(StepError::Fatal)?
-                    {
-                        Some(follow_up) => {
-                            self.add_message("user", follow_up, Map::new());
-                        }
-                        None => {
-                            return Ok(Some(AgentRunResult {
-                                exit_status: ExitStatus::Submitted,
-                                result: summary,
-                            }));
-                        }
-                    }
+                    return Ok(Some(AgentRunResult {
+                        exit_status: ExitStatus::Submitted,
+                        result: summary,
+                    }));
                 }
                 Ok(None)
             }
@@ -700,32 +635,11 @@ impl DefaultAgent {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                match self
-                    .policy
-                    .confirm_submission(&summary)
-                    .await
-                    .map_err(StepError::Fatal)?
-                {
-                    Some(follow_up) => {
-                        self.add_tool_message(
-                            &tc.id,
-                            &tc.name,
-                            format!("Submission rejected by user. Follow-up: {follow_up}"),
-                        );
-                        Ok(None)
-                    }
-                    None => {
-                        self.add_tool_message(
-                            &tc.id,
-                            &tc.name,
-                            "Task submission accepted.".to_string(),
-                        );
-                        Ok(Some(AgentRunResult {
-                            exit_status: ExitStatus::Submitted,
-                            result: summary,
-                        }))
-                    }
-                }
+                self.add_tool_message(&tc.id, &tc.name, "Task submission accepted.".to_string());
+                Ok(Some(AgentRunResult {
+                    exit_status: ExitStatus::Submitted,
+                    result: summary,
+                }))
             }
             other => {
                 self.add_tool_message(
@@ -741,27 +655,20 @@ impl DefaultAgent {
     async fn run_loop(&mut self) -> Result<AgentRunResult> {
         loop {
             let step_outcome: Result<Option<AgentRunResult>, StepError> = async {
-                let (action, from_human) = match self
-                    .policy
-                    .next_human_action()
+                let action = match self
+                    .human_input
+                    .next_action()
                     .await
                     .map_err(StepError::Fatal)?
                 {
-                    Some(PolicyDecision::Execute(cmd)) => {
+                    Some(HumanAction::Execute(cmd)) => {
                         let wrapped = format!("```bash\n{cmd}\n```");
                         let mut extra = Map::new();
                         extra.insert("source".into(), json!("human"));
                         self.add_assistant_message(wrapped, Vec::new(), extra);
-                        (cmd, true)
+                        cmd
                     }
-                    Some(PolicyDecision::RunSideCommand(cmd)) => {
-                        self.run_side_command(&cmd).await;
-                        return Ok(None);
-                    }
-                    Some(PolicyDecision::Skip(msg)) => {
-                        return Err(StepError::NonTerminating(msg));
-                    }
-                    Some(PolicyDecision::Exit(msg)) => {
+                    Some(HumanAction::Exit(msg)) => {
                         return Err(StepError::Terminating(ExitStatus::UserExited, msg));
                     }
                     None => {
@@ -778,36 +685,15 @@ impl DefaultAgent {
                                 prompts::DEFAULT_TOOL_FORMAT_ERROR_TEMPLATE.to_string(),
                             ));
                         }
-                        let proposed = self.parse_action(&resp.content)?;
-                        (proposed, false)
+                        self.parse_action(&resp.content)?
                     }
                 };
 
-                let approved_action = if from_human {
-                    action
-                } else {
-                    self.review_loop(&action).await?
-                };
-
-                self.sink
-                    .on_event(AgentEvent::CommandStart(&approved_action));
-                let output = self.execute_command(&approved_action).await?;
+                self.sink.on_event(AgentEvent::CommandStart(&action));
+                let output = self.execute_command(&action).await?;
 
                 if let Some(summary) = check_submission(&output) {
-                    match self
-                        .policy
-                        .confirm_submission(&summary)
-                        .await
-                        .map_err(StepError::Fatal)?
-                    {
-                        Some(follow_up) => {
-                            self.record_observation(&output).map_err(StepError::Fatal)?;
-                            return Err(StepError::NonTerminating(follow_up));
-                        }
-                        None => {
-                            return Err(StepError::Terminating(ExitStatus::Submitted, summary));
-                        }
-                    }
+                    return Err(StepError::Terminating(ExitStatus::Submitted, summary));
                 }
 
                 self.record_observation(&output).map_err(StepError::Fatal)?;

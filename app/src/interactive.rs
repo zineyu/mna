@@ -5,7 +5,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use owo_colors::OwoColorize;
 
-use crate::agent::{ActionPolicy, AgentEvent, AgentMode, EventSink, PolicyDecision};
+use crate::agent::{AgentEvent, EventSink, HumanAction, HumanInput};
 use crate::env::ExecOutput;
 use crate::trajectory::SqliteTrajectoryStore;
 
@@ -49,15 +49,12 @@ impl EventSink for CliEventSink {
                 println!("{}", "--- Agent ---".cyan().bold());
                 println!("{content}");
             }
-            AgentEvent::CommandFinished(output) | AgentEvent::SideCommandFinished(output) => {
+            AgentEvent::CommandFinished(output) => {
                 display_observation(output);
             }
             AgentEvent::EnvBuildFailed(err) => {
                 println!("{}", "--- Nix Environment Build Failed ---".red().bold());
                 println!("{err}");
-            }
-            AgentEvent::SideCommandError(err) => {
-                println!("{} {err}", "Error:".red().bold());
             }
             AgentEvent::MessageRecorded { .. }
             | AgentEvent::ModelStatsUpdated(_)
@@ -101,90 +98,17 @@ impl EventSink for SqliteTrajectorySink {
     }
 }
 
-pub struct CliInteractivePolicy {
-    mode: AgentMode,
-    confirm_exit: bool,
-}
-
-impl CliInteractivePolicy {
-    pub fn new(mode: AgentMode, confirm_exit: bool) -> Self {
-        Self { mode, confirm_exit }
-    }
-}
+#[derive(Debug, Default)]
+pub struct CliHumanInput;
 
 #[async_trait]
-impl ActionPolicy for CliInteractivePolicy {
-    async fn next_human_action(&mut self) -> Result<Option<PolicyDecision>> {
-        if self.mode != AgentMode::Human {
-            return Ok(None);
-        }
+impl HumanInput for CliHumanInput {
+    async fn next_action(&mut self) -> Result<Option<HumanAction>> {
         let cmd = prompt_line_async(format!("{} ", "nix-bash>".yellow().bold())).await?;
         let trimmed = cmd.trim();
         if matches!(trimmed, "/quit" | "/exit" | "q") {
-            return Ok(Some(PolicyDecision::Exit("Exited by user.".to_string())));
+            return Ok(Some(HumanAction::Exit("Exited by user.".to_string())));
         }
-        Ok(Some(PolicyDecision::Execute(trimmed.to_string())))
-    }
-
-    async fn review_action(&mut self, action: &str) -> Result<PolicyDecision> {
-        if self.mode == AgentMode::Yolo {
-            return Ok(PolicyDecision::Execute(action.to_string()));
-        }
-        println!("{}", "--- Pending Nix Command ---".yellow().bold());
-        println!("{action}");
-        let choice = prompt_line_async(
-            "[Enter]=run, y=yolo, s=skip, !cmd=run custom, q=quit > ".to_string(),
-        )
-        .await?;
-        let trimmed = choice.trim();
-        if trimmed.is_empty() {
-            return Ok(PolicyDecision::Execute(action.to_string()));
-        }
-        if trimmed.eq_ignore_ascii_case("y") {
-            self.mode = AgentMode::Yolo;
-            println!("{}", "Switched to yolo mode.".dimmed());
-            return Ok(PolicyDecision::Execute(action.to_string()));
-        }
-        if trimmed.eq_ignore_ascii_case("s") {
-            let feedback = prompt_line_async("Feedback for agent: ".to_string()).await?;
-            let msg = if feedback.trim().is_empty() {
-                "Action skipped by user.".to_string()
-            } else {
-                format!("User skipped that command. Feedback: {}", feedback.trim())
-            };
-            return Ok(PolicyDecision::Skip(msg));
-        }
-        if trimmed.eq_ignore_ascii_case("q") {
-            return Ok(PolicyDecision::Exit("Exited by user.".to_string()));
-        }
-        if let Some(custom_cmd) = trimmed.strip_prefix('!') {
-            let custom_cmd = custom_cmd.trim();
-            if !custom_cmd.is_empty() {
-                return Ok(PolicyDecision::RunSideCommand(custom_cmd.to_string()));
-            }
-            return Ok(PolicyDecision::Skip(
-                "Empty side command; please wait for next action.".to_string(),
-            ));
-        }
-        Ok(PolicyDecision::Skip(format!(
-            "User message instead of running command: {trimmed}"
-        )))
-    }
-
-    async fn confirm_submission(&mut self, _summary: &str) -> Result<Option<String>> {
-        if !self.confirm_exit || self.mode == AgentMode::Yolo {
-            return Ok(None);
-        }
-        let reply = prompt_line_async(
-            "Agent wants to finish. Press Enter to accept, or type follow-up instructions: "
-                .to_string(),
-        )
-        .await?;
-        let trimmed = reply.trim();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed.to_string()))
-        }
+        Ok(Some(HumanAction::Execute(trimmed.to_string())))
     }
 }

@@ -6,7 +6,6 @@ Current Nix shell environment:
 - Project flake.nix merged: {{ project_flake_uri }} (devShell: {{ devshell_attr }})
 - Dedicated agent flake.nix: {{ agent_flake_nix }}
 - Pure / isolated env: {{ nix_pure }}
-- Sandbox: {{ sandbox }}
 - Platform: {{ system }} ({{ release }}, {{ machine }})
 
 Your shell is constructed at runtime by **merging** the project's `flake.nix` devShell (if present) with the dedicated per-project `flake.nix` devShell at:
@@ -39,7 +38,6 @@ Current Nix shell environment:
 - Project flake.nix merged: {{ project_flake_uri }} (devShell: {{ devshell_attr }})
 - Dedicated agent flake.nix: {{ agent_flake_nix }}
 - Pure / isolated env: {{ nix_pure }}
-- Sandbox: {{ sandbox }}
 - Platform: {{ system }} ({{ release }}, {{ machine }})
 
 Your shell is constructed at runtime by **merging** the project's `flake.nix` devShell (if present) with the dedicated per-project `flake.nix` devShell at:

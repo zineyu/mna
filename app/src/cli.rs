@@ -2,18 +2,18 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use owo_colors::OwoColorize;
 
 use crate::agent::{
     ActionMode, AgentConfig, AgentMode, CompositeEventSink, DefaultAgent, EventSink, ExitStatus,
+    HumanInput, NoopHumanInput,
 };
 use crate::env::{
-    default_agent_dir, ensure_project_flake_file, Environment, NixEnvironment,
-    NixEnvironmentConfig, SandboxMode,
+    default_agent_dir, ensure_project_flake_file, Environment, NixEnvironment, NixEnvironmentConfig,
 };
-use crate::interactive::{CliEventSink, CliInteractivePolicy, SqliteTrajectorySink};
+use crate::interactive::{CliEventSink, CliHumanInput, SqliteTrajectorySink};
 use crate::model::{create_model, ModelConfig};
 use crate::trajectory::{
     default_db_path, generate_session_id, load_trajectory_json, save_trajectory, LoadedTrajectory,
@@ -41,26 +41,6 @@ pub enum Commands {
     ShellInit(ShellInitArgs),
     /// List or inspect SQLite-stored agent sessions
     Sessions(SessionsArgs),
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SandboxArg {
-    #[default]
-    None,
-    Auto,
-    Bwrap,
-    SandboxExec,
-}
-
-impl From<SandboxArg> for SandboxMode {
-    fn from(arg: SandboxArg) -> Self {
-        match arg {
-            SandboxArg::None => SandboxMode::None,
-            SandboxArg::Auto => SandboxMode::Auto,
-            SandboxArg::Bwrap => SandboxMode::Bwrap,
-            SandboxArg::SandboxExec => SandboxMode::SandboxExec,
-        }
-    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,12 +90,6 @@ pub struct NixShellArgs {
     /// Disable isolated/pure Nix shell
     #[arg(long)]
     pub no_pure: bool,
-    /// OS process sandbox backend (none, auto, bwrap, sandbox-exec)
-    #[arg(long, value_enum, default_value_t = SandboxArg::None)]
-    pub sandbox: SandboxArg,
-    /// Disable network access inside OS sandbox (supported by bwrap and sandbox-exec)
-    #[arg(long)]
-    pub sandbox_no_net: bool,
     /// Command timeout in seconds
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
@@ -135,8 +109,6 @@ impl NixShellArgs {
             disable_flake: self.no_flake,
             nixpkgs_flake: self.nixpkgs_flake.clone(),
             pure: self.pure && !self.no_pure,
-            sandbox: self.sandbox.into(),
-            sandbox_allow_network: !self.sandbox_no_net,
             timeout: self.timeout,
             env_build_timeout: self.env_build_timeout,
             ..Default::default()
@@ -187,11 +159,8 @@ pub struct RunArgs {
     /// Maximum API cost in USD
     #[arg(long, default_value_t = 3.0)]
     pub cost_limit: f64,
-    /// Run without interactive confirmation
-    #[arg(long)]
-    pub yolo: bool,
     /// Run in human shell mode (enter bash commands manually)
-    #[arg(long, conflicts_with_all = ["yolo", "no_interactive"])]
+    #[arg(long, conflicts_with = "no_interactive")]
     pub human: bool,
     /// Disable interactive UI
     #[arg(long)]
@@ -441,7 +410,6 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 println!("{} {}", "Project devShell:".bold(), attr);
             }
             println!("{} {}", "Pure:".bold(), env.config.pure);
-            println!("{} {}", "Sandbox:".bold(), env.config.sandbox.as_str());
             println!("{} {}", "CWD:".bold(), resolved.exec_cwd.display());
             println!(
                 "{} {}",
@@ -465,18 +433,10 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             Ok(out.returncode)
         }
         Commands::Run(args) => {
-            if args.no_interactive && !args.yolo {
-                bail!(
-                    "--no-interactive requires --yolo; refusing to run without confirmation policy"
-                );
-            }
-
             let mode = if args.human {
                 AgentMode::Human
-            } else if args.yolo {
-                AgentMode::Yolo
             } else {
-                AgentMode::Confirm
+                AgentMode::Auto
             };
 
             let model_cfg = ModelConfig {
@@ -574,24 +534,12 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             let model = create_model(model_cfg)?;
             let env: Box<dyn Environment> = Box::new(env_impl);
 
-            let confirm_exit = agent_cfg.confirm_exit;
-            let mut agent = if args.no_interactive {
-                DefaultAgent::with_hooks(
-                    model,
-                    env,
-                    agent_cfg,
-                    Box::new(crate::agent::YoloPolicy),
-                    sink,
-                )
+            let human_input: Box<dyn HumanInput> = if args.human {
+                Box::new(CliHumanInput)
             } else {
-                DefaultAgent::with_hooks(
-                    model,
-                    env,
-                    agent_cfg,
-                    Box::new(CliInteractivePolicy::new(mode, confirm_exit)),
-                    sink,
-                )
+                Box::new(NoopHumanInput)
             };
+            let mut agent = DefaultAgent::with_hooks(model, env, agent_cfg, human_input, sink);
 
             let run_outcome = match resumed {
                 Some(r) => agent.resume(&task, r.messages, &r.model_stats).await,
