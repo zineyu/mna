@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     compute_cost, is_retryable_status, Message, Model, ModelConfig, ModelResponse, ModelStats,
-    ToolCall, ToolDefinition,
+    Role, ToolCall, ToolDefinition,
 };
 
 pub struct GenAiModel {
@@ -133,10 +133,10 @@ impl GenAiModel {
         let mut system_parts = Vec::new();
         let mut chat_messages = Vec::new();
         for message in messages {
-            match message.role.as_str() {
-                "system" => system_parts.push(message.content.as_str()),
-                "user" => chat_messages.push(ChatMessage::user(message.content.clone())),
-                "assistant" => {
+            match message.role {
+                Role::System => system_parts.push(message.content.as_str()),
+                Role::User => chat_messages.push(ChatMessage::user(message.content.clone())),
+                Role::Assistant => {
                     if message.tool_calls.is_empty() {
                         chat_messages.push(ChatMessage::assistant(message.content.clone()));
                     } else {
@@ -156,7 +156,7 @@ impl GenAiModel {
                             .push(ChatMessage::assistant(MessageContent::from_parts(parts)));
                     }
                 }
-                "tool" => {
+                Role::Tool => {
                     if let Some(call_id) = &message.tool_call_id {
                         let mut tr = ToolResponse::new(call_id.clone(), message.content.clone());
                         if let Some(name) = &message.tool_name {
@@ -167,7 +167,6 @@ impl GenAiModel {
                         chat_messages.push(ChatMessage::tool(message.content.clone()));
                     }
                 }
-                other => return Err(anyhow!("unsupported message role: {other}")),
             }
         }
 

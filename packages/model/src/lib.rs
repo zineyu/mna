@@ -10,7 +10,7 @@ pub use config::ModelConfig;
 pub use deterministic::{DeterministicModel, DeterministicModelConfig, DeterministicStep};
 pub use genai_client::GenAiModel;
 pub use types::{
-    compute_cost, is_retryable_status, Message, Model, ModelResponse, ModelStats, ToolCall,
+    compute_cost, is_retryable_status, Message, Model, ModelResponse, ModelStats, Role, ToolCall,
     ToolDefinition,
 };
 

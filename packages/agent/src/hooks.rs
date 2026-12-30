@@ -1,31 +1,8 @@
 use std::sync::Arc;
 
-use anyhow::Result;
-use async_trait::async_trait;
-
 use crate::ExitStatus;
 use mini_nix_agent_env::{ExecOutput, OutputStream};
 use mini_nix_agent_model::{Message, ModelStats};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HumanAction {
-    Execute(String),
-    Exit(String),
-}
-
-#[async_trait]
-pub trait HumanInput: Send {
-    /// Optionally provide the next action directly (e.g., human shell mode).
-    /// Return `Ok(None)` to query the model as usual.
-    async fn next_action(&mut self) -> Result<Option<HumanAction>> {
-        Ok(None)
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct NoopHumanInput;
-
-impl HumanInput for NoopHumanInput {}
 
 pub enum AgentEvent<'a> {
     AssistantResponse(&'a str),

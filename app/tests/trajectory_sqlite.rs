@@ -2,10 +2,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use mini_nix_agent::agent::{ActionMode, Agent, AgentConfig, ExitStatus};
+use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
 use mini_nix_agent::hooks::SqliteTrajectorySink;
-use mini_nix_agent::model::{DeterministicModel, DeterministicStep, Message, ModelStats, ToolCall};
+use mini_nix_agent::model::{
+    DeterministicModel, DeterministicStep, Message, ModelStats, Role, ToolCall,
+};
 use mini_nix_agent::trajectory::{load_trajectory_json, save_trajectory, SqliteTrajectoryStore};
 use serde_json::json;
 use tempfile::TempDir;
@@ -70,17 +72,17 @@ fn sqlite_store_incremental_persist_list_and_load() {
         .create_session("s-1", "Fix tests", "/workspace", &env_info)
         .unwrap();
     store
-        .append_message("s-1", 0, &Message::text("system", "sys", 1.0))
+        .append_message("s-1", 0, &Message::text(Role::System, "sys", 1.0))
         .unwrap();
     store
-        .append_message("s-1", 1, &Message::text("user", "Fix tests", 2.0))
+        .append_message("s-1", 1, &Message::text(Role::User, "Fix tests", 2.0))
         .unwrap();
     store
         .append_message(
             "s-1",
             2,
             &Message {
-                role: "assistant".to_string(),
+                role: Role::Assistant,
                 content: "running".to_string(),
                 timestamp: 3.0,
                 tool_calls: vec![ToolCall {
@@ -142,17 +144,21 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
             .create_session("s-interrupted", "Resume me", "/workspace", &env_info)
             .unwrap();
         guard
-            .append_message("s-interrupted", 0, &Message::text("system", "sys", 1.0))
+            .append_message("s-interrupted", 0, &Message::text(Role::System, "sys", 1.0))
             .unwrap();
         guard
-            .append_message("s-interrupted", 1, &Message::text("user", "Resume me", 2.0))
+            .append_message(
+                "s-interrupted",
+                1,
+                &Message::text(Role::User, "Resume me", 2.0),
+            )
             .unwrap();
         guard
             .append_message(
                 "s-interrupted",
                 2,
                 &Message {
-                    role: "assistant".to_string(),
+                    role: Role::Assistant,
                     content: String::new(),
                     timestamp: 3.0,
                     tool_calls: vec![ToolCall {
@@ -195,16 +201,7 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
         0.1,
     ));
     let env = Box::new(StaticEnv::new(vec![]));
-    let mut agent = Agent::with_hooks(
-        model,
-        env,
-        AgentConfig {
-            action_mode: ActionMode::Tools,
-            ..Default::default()
-        },
-        Box::new(mini_nix_agent::agent::NoopHumanInput),
-        sink,
-    );
+    let mut agent = Agent::with_hooks(model, env, AgentConfig::default(), sink);
 
     let res = agent
         .resume(&loaded.task, loaded.messages, &loaded.model_stats)
@@ -226,7 +223,7 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
 
     let after = store.lock().unwrap().load_session("s-interrupted").unwrap();
     assert_eq!(after.exit_status, "Submitted");
-    assert_eq!(after.messages[3].role, "tool");
+    assert_eq!(after.messages[3].role, Role::Tool);
     assert_eq!(after.messages[3].tool_call_id.as_deref(), Some("orphan_1"));
     assert!(after.messages[3].content.contains("interrupted"));
     assert_eq!(after.model_stats.n_calls, 2);
@@ -237,8 +234,8 @@ fn load_legacy_traj_json_round_trip() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("legacy.traj.json");
     let messages = vec![
-        Message::text("system", "sys", 1.0),
-        Message::text("user", "task prompt", 2.0),
+        Message::text(Role::System, "sys", 1.0),
+        Message::text(Role::User, "task prompt", 2.0),
     ];
     let stats = ModelStats {
         provider: "openai".to_string(),

@@ -1,24 +1,10 @@
-use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
-use async_trait::async_trait;
 use owo_colors::OwoColorize;
 
-use crate::agent::{AgentEvent, EventSink, HumanAction, HumanInput};
+use crate::agent::{AgentEvent, EventSink};
 use crate::env::ExecOutput;
 use crate::trajectory::SqliteTrajectoryStore;
-
-async fn prompt_line_async(prompt: String) -> Result<String> {
-    tokio::task::spawn_blocking(move || -> Result<String> {
-        print!("{prompt}");
-        io::stdout().flush()?;
-        let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
-        Ok(line.trim_end_matches(&['\n', '\r'][..]).to_string())
-    })
-    .await?
-}
 
 fn display_observation(output: &ExecOutput) {
     let header = format!("--- Nix Shell (rc={}) ---", output.returncode);
@@ -95,20 +81,5 @@ impl EventSink for SqliteTrajectorySink {
             }
             _ => {}
         }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct CliHumanInput;
-
-#[async_trait]
-impl HumanInput for CliHumanInput {
-    async fn next_action(&mut self) -> Result<Option<HumanAction>> {
-        let cmd = prompt_line_async(format!("{} ", "nix-bash>".yellow().bold())).await?;
-        let trimmed = cmd.trim();
-        if matches!(trimmed, "/quit" | "/exit" | "q") {
-            return Ok(Some(HumanAction::Exit("Exited by user.".to_string())));
-        }
-        Ok(Some(HumanAction::Execute(trimmed.to_string())))
     }
 }

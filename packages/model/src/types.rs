@@ -1,7 +1,50 @@
-use anyhow::Result;
+use std::fmt;
+use std::str::FromStr;
+
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "system" => Ok(Self::System),
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            "tool" => Ok(Self::Tool),
+            other => Err(anyhow!("unsupported message role: {other}")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
@@ -19,7 +62,7 @@ pub struct ToolCall {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
-    pub role: String,
+    pub role: Role,
     pub content: String,
     pub timestamp: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -33,9 +76,9 @@ pub struct Message {
 }
 
 impl Message {
-    pub fn text(role: impl Into<String>, content: impl Into<String>, timestamp: f64) -> Self {
+    pub fn text(role: Role, content: impl Into<String>, timestamp: f64) -> Self {
         Self {
-            role: role.into(),
+            role,
             content: content.into(),
             timestamp,
             tool_calls: Vec::new(),

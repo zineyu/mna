@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 
-use crate::agent::ActionMode;
 use crate::env::NixEnvironmentConfig;
 
 #[derive(Parser, Debug)]
@@ -27,24 +26,6 @@ pub enum Commands {
     ShellInit(ShellInitArgs),
     /// List or inspect SQLite-stored agent sessions
     Sessions(SessionsArgs),
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ActionModeArg {
-    #[default]
-    Auto,
-    Tools,
-    Text,
-}
-
-impl From<ActionModeArg> for ActionMode {
-    fn from(arg: ActionModeArg) -> Self {
-        match arg {
-            ActionModeArg::Auto => ActionMode::Auto,
-            ActionModeArg::Tools => ActionMode::Tools,
-            ActionModeArg::Text => ActionMode::Text,
-        }
-    }
 }
 
 #[derive(Args, Debug)]
@@ -130,9 +111,6 @@ pub struct RunArgs {
     /// Output token cost per million tokens (USD)
     #[arg(long, default_value_t = 0.0)]
     pub output_cost_per_million: f64,
-    /// Action protocol: auto (native tools + bash-block fallback), tools, or text
-    #[arg(long, value_enum, default_value_t = ActionModeArg::Auto)]
-    pub action_mode: ActionModeArg,
     /// Disable prompt caching hints
     #[arg(long)]
     pub no_prompt_cache: bool,
@@ -145,9 +123,6 @@ pub struct RunArgs {
     /// Maximum API cost in USD
     #[arg(long, default_value_t = 3.0)]
     pub cost_limit: f64,
-    /// Run in human shell mode (enter bash commands manually)
-    #[arg(long, conflicts_with = "no_interactive")]
-    pub human: bool,
     /// Disable interactive UI
     #[arg(long)]
     pub no_interactive: bool,

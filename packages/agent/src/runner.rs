@@ -1,18 +1,16 @@
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use minijinja::{Environment as JinjaEnv, UndefinedBehavior};
-use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
 use mini_nix_agent_env::{Environment, ExecError, ExecOutput, OutputChunkCallback};
-use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, ToolCall};
+use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, Role, ToolCall};
 
-use crate::config::{ActionMode, AgentConfig, AgentRunResult, ExitStatus, StepError};
-use crate::context::build_model_context;
-use crate::hooks::{AgentEvent, EventSink, HumanAction, HumanInput, NoopEventSink, NoopHumanInput};
+use crate::config::{AgentConfig, AgentRunResult, ExitStatus, StepError};
+use crate::context::{build_model_context, FOLD_MIN_CHARS, FOLD_PREVIEW_CHARS};
+use crate::hooks::{AgentEvent, EventSink, NoopEventSink};
 use crate::prompts;
 use crate::protocol::{builtin_tools, check_submission, now_timestamp, truncate_output};
 
@@ -21,46 +19,30 @@ pub struct Agent {
     pub env: Box<dyn Environment>,
     pub config: AgentConfig,
     pub messages: Vec<Message>,
-    pub human_input: Box<dyn HumanInput>,
     pub sink: Arc<dyn EventSink>,
     task: String,
     start_time: Option<Instant>,
-    compiled_regex: RefCell<Option<(String, Regex)>>,
 }
 
 impl Agent {
     pub fn new(model: Box<dyn Model>, env: Box<dyn Environment>, config: AgentConfig) -> Self {
-        Self::with_hooks(
-            model,
-            env,
-            config,
-            Box::new(NoopHumanInput),
-            Arc::new(NoopEventSink),
-        )
+        Self::with_hooks(model, env, config, Arc::new(NoopEventSink))
     }
 
     pub fn with_hooks(
         model: Box<dyn Model>,
         env: Box<dyn Environment>,
         config: AgentConfig,
-        human_input: Box<dyn HumanInput>,
         sink: Arc<dyn EventSink>,
     ) -> Self {
-        let compiled = RegexBuilder::new(&config.action_regex)
-            .dot_matches_new_line(true)
-            .build()
-            .ok()
-            .map(|re| (config.action_regex.clone(), re));
         Self {
             model,
             env,
             config,
             messages: Vec::new(),
-            human_input,
             sink,
             task: String::new(),
             start_time: None,
-            compiled_regex: RefCell::new(compiled),
         }
     }
 
@@ -96,9 +78,9 @@ impl Agent {
         });
     }
 
-    pub fn add_message(&mut self, role: &str, content: String, extra: Map<String, Value>) {
+    pub fn add_message(&mut self, role: Role, content: String, extra: Map<String, Value>) {
         self.push_message(Message {
-            role: role.to_string(),
+            role,
             content,
             timestamp: now_timestamp(),
             tool_calls: Vec::new(),
@@ -115,7 +97,7 @@ impl Agent {
         extra: Map<String, Value>,
     ) {
         self.push_message(Message {
-            role: "assistant".to_string(),
+            role: Role::Assistant,
             content,
             timestamp: now_timestamp(),
             tool_calls,
@@ -127,7 +109,7 @@ impl Agent {
 
     fn add_tool_message(&mut self, call_id: &str, tool_name: &str, content: String) {
         self.push_message(Message {
-            role: "tool".to_string(),
+            role: Role::Tool,
             content,
             timestamp: now_timestamp(),
             tool_calls: Vec::new(),
@@ -137,37 +119,15 @@ impl Agent {
         });
     }
 
-    fn effective_system_template(&self) -> &str {
-        if self.config.action_mode != ActionMode::Text
-            && self.config.system_template == prompts::DEFAULT_SYSTEM_TEMPLATE
-        {
-            prompts::DEFAULT_TOOL_SYSTEM_TEMPLATE
-        } else {
-            &self.config.system_template
-        }
-    }
-
-    fn effective_instance_template(&self) -> &str {
-        if self.config.action_mode != ActionMode::Text
-            && self.config.instance_template == prompts::DEFAULT_INSTANCE_TEMPLATE
-        {
-            prompts::DEFAULT_TOOL_INSTANCE_TEMPLATE
-        } else {
-            &self.config.instance_template
-        }
-    }
-
     pub fn init_run(&mut self, task: &str) -> Result<()> {
         self.task = task.to_string();
         self.messages.clear();
         self.start_time = Some(Instant::now());
 
-        let sys_tpl = self.effective_system_template().to_string();
-        let system_msg = self.render_template(&sys_tpl, Map::new())?;
-        self.add_message("system", system_msg, Map::new());
-        let inst_tpl = self.effective_instance_template().to_string();
-        let instance_msg = self.render_template(&inst_tpl, Map::new())?;
-        self.add_message("user", instance_msg, Map::new());
+        let system_msg = self.render_template(prompts::DEFAULT_SYSTEM_TEMPLATE, Map::new())?;
+        self.add_message(Role::System, system_msg, Map::new());
+        let instance_msg = self.render_template(prompts::DEFAULT_INSTANCE_TEMPLATE, Map::new())?;
+        self.add_message(Role::User, instance_msg, Map::new());
         Ok(())
     }
 
@@ -213,42 +173,6 @@ impl Agent {
         Some(remaining.ceil().max(1.0) as u64)
     }
 
-    pub fn parse_action(&self, content: &str) -> Result<String, StepError> {
-        let mut cache = self.compiled_regex.borrow_mut();
-        let needs_compile = cache
-            .as_ref()
-            .is_none_or(|(pat, _)| pat != &self.config.action_regex);
-        if needs_compile {
-            let re = RegexBuilder::new(&self.config.action_regex)
-                .dot_matches_new_line(true)
-                .build()
-                .map_err(|e| {
-                    StepError::Fatal(anyhow::Error::from(e).context("invalid action_regex"))
-                })?;
-            *cache = Some((self.config.action_regex.clone(), re));
-        }
-        let re = &cache.as_ref().expect("regex compiled").1;
-
-        let actions: Vec<String> = re
-            .captures_iter(content)
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().trim().to_string()))
-            .collect();
-        drop(cache);
-
-        if actions.len() == 1 {
-            return Ok(actions[0].clone());
-        }
-        let mut extra = Map::new();
-        extra.insert(
-            "actions".into(),
-            Value::Array(actions.into_iter().map(Value::String).collect()),
-        );
-        let msg = self
-            .render_template(&self.config.format_error_template, extra)
-            .map_err(StepError::Fatal)?;
-        Err(StepError::NonTerminating(msg))
-    }
-
     pub async fn execute_command(&self, action: &str) -> Result<ExecOutput, StepError> {
         let sink = Arc::clone(&self.sink);
         let chunk_cb: OutputChunkCallback = Arc::new(move |stream, chunk| {
@@ -277,7 +201,7 @@ impl Agent {
                     )),
                 );
                 let msg = self
-                    .render_template(&self.config.timeout_template, extra)
+                    .render_template(prompts::DEFAULT_TIMEOUT_TEMPLATE, extra)
                     .map_err(StepError::Fatal)?;
                 return Err(StepError::NonTerminating(msg));
             }
@@ -289,7 +213,7 @@ impl Agent {
                 let mut extra = Map::new();
                 extra.insert("error".into(), Value::String(error));
                 let msg = self
-                    .render_template(&self.config.env_error_template, extra)
+                    .render_template(prompts::DEFAULT_ENV_ERROR_TEMPLATE, extra)
                     .map_err(StepError::Fatal)?;
                 return Err(StepError::NonTerminating(msg));
             }
@@ -317,12 +241,12 @@ impl Agent {
                 "output": formatted,
             }),
         );
-        self.render_template(&self.config.action_observation_template, extra)
+        self.render_template(prompts::DEFAULT_ACTION_OBSERVATION_TEMPLATE, extra)
     }
 
     pub fn record_observation(&mut self, output: &ExecOutput) -> Result<()> {
         let obs = self.format_observation(output)?;
-        self.add_message("user", obs, Map::new());
+        self.add_message(Role::User, obs, Map::new());
         Ok(())
     }
 
@@ -333,17 +257,12 @@ impl Agent {
         let context = build_model_context(
             &self.messages,
             self.config.keep_recent_observations,
-            self.config.fold_min_chars,
-            self.config.fold_preview_chars,
+            FOLD_MIN_CHARS,
+            FOLD_PREVIEW_CHARS,
         );
-        let tools = if self.config.action_mode == ActionMode::Text {
-            Vec::new()
-        } else {
-            builtin_tools()
-        };
         let resp = self
             .model
-            .query(&context, &tools)
+            .query(&context, &builtin_tools())
             .await
             .map_err(StepError::Fatal)?;
         let stats = self.model.stats();
@@ -434,49 +353,17 @@ impl Agent {
     async fn run_loop(&mut self) -> Result<AgentRunResult> {
         loop {
             let step_outcome: Result<Option<AgentRunResult>, StepError> = async {
-                let action = match self
-                    .human_input
-                    .next_action()
-                    .await
-                    .map_err(StepError::Fatal)?
-                {
-                    Some(HumanAction::Execute(cmd)) => {
-                        let wrapped = format!("```bash\n{cmd}\n```");
-                        let mut extra = Map::new();
-                        extra.insert("source".into(), json!("human"));
-                        self.add_assistant_message(wrapped, Vec::new(), extra);
-                        cmd
-                    }
-                    Some(HumanAction::Exit(msg)) => {
-                        return Err(StepError::Terminating(ExitStatus::UserExited, msg));
-                    }
-                    None => {
-                        let resp = self.query_model().await?;
-                        if !resp.content.is_empty() || resp.tool_calls.is_empty() {
-                            self.sink
-                                .on_event(AgentEvent::AssistantResponse(&resp.content));
-                        }
-                        if !resp.tool_calls.is_empty() {
-                            return self.handle_tool_calls(&resp.tool_calls).await;
-                        }
-                        if self.config.action_mode == ActionMode::Tools {
-                            return Err(StepError::NonTerminating(
-                                prompts::DEFAULT_TOOL_FORMAT_ERROR_TEMPLATE.to_string(),
-                            ));
-                        }
-                        self.parse_action(&resp.content)?
-                    }
-                };
-
-                self.sink.on_event(AgentEvent::CommandStart(&action));
-                let output = self.execute_command(&action).await?;
-
-                if let Some(summary) = check_submission(&output) {
-                    return Err(StepError::Terminating(ExitStatus::Submitted, summary));
+                let resp = self.query_model().await?;
+                if !resp.content.is_empty() || resp.tool_calls.is_empty() {
+                    self.sink
+                        .on_event(AgentEvent::AssistantResponse(&resp.content));
                 }
-
-                self.record_observation(&output).map_err(StepError::Fatal)?;
-                Ok(None)
+                if !resp.tool_calls.is_empty() {
+                    return self.handle_tool_calls(&resp.tool_calls).await;
+                }
+                Err(StepError::NonTerminating(
+                    prompts::DEFAULT_FORMAT_ERROR_TEMPLATE.to_string(),
+                ))
             }
             .await;
 
@@ -490,10 +377,10 @@ impl Agent {
                     return Ok(res);
                 }
                 Err(StepError::NonTerminating(msg)) => {
-                    self.add_message("user", msg, Map::new());
+                    self.add_message(Role::User, msg, Map::new());
                 }
                 Err(StepError::Terminating(exit_status, msg)) => {
-                    self.add_message("user", msg.clone(), Map::new());
+                    self.add_message(Role::User, msg.clone(), Map::new());
                     self.sink.on_event(AgentEvent::Finished {
                         exit_status,
                         result: &msg,
@@ -514,8 +401,7 @@ impl Agent {
     }
 
     /// Resume a previously saved session from SQLite or a `.traj.json` file.
-    /// Repairs a dangling assistant turn (pending tool calls or unexecuted text action)
-    /// before continuing the control loop.
+    /// Repairs a dangling assistant turn (pending tool calls) before continuing the control loop.
     pub async fn resume(
         &mut self,
         task: &str,
@@ -528,7 +414,7 @@ impl Agent {
         self.start_time = Some(Instant::now());
 
         if let Some(last) = self.messages.last().cloned() {
-            if last.role == "assistant" {
+            if last.role == Role::Assistant {
                 if !last.tool_calls.is_empty() {
                     for tc in &last.tool_calls {
                         self.add_tool_message(
@@ -539,7 +425,7 @@ impl Agent {
                     }
                 } else {
                     self.add_message(
-                        "user",
+                        Role::User,
                         "Previous session was interrupted before your action executed. Please continue the task.".to_string(),
                         Map::new(),
                     );

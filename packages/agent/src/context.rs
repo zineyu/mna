@@ -1,10 +1,13 @@
-use mini_nix_agent_model::Message;
+use mini_nix_agent_model::{Message, Role};
+
+pub const FOLD_MIN_CHARS: usize = 600;
+pub const FOLD_PREVIEW_CHARS: usize = 200;
 
 fn is_observation_message(idx: usize, msg: &Message) -> bool {
-    if msg.role == "tool" {
+    if msg.role == Role::Tool {
         return true;
     }
-    msg.role == "user" && idx > 1 && msg.content.contains("<returncode>")
+    msg.role == Role::User && idx > 1 && msg.content.contains("<returncode>")
 }
 
 fn extract_returncode(content: &str) -> Option<String> {

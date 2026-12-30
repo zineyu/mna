@@ -5,13 +5,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use owo_colors::OwoColorize;
 
-use crate::agent::{
-    Agent, AgentConfig, CompositeEventSink, EventSink, ExitStatus, HumanInput, NoopHumanInput,
-};
+use crate::agent::{Agent, AgentConfig, CompositeEventSink, EventSink, ExitStatus};
 use crate::cli::RunArgs;
 use crate::commands::resolve_db_path;
 use crate::env::{Environment, NixEnvironment};
-use crate::hooks::{CliEventSink, CliHumanInput, SqliteTrajectorySink};
+use crate::hooks::{CliEventSink, SqliteTrajectorySink};
 use crate::model::{create_model, ModelConfig};
 use crate::trajectory::{
     generate_session_id, load_trajectory_json, save_trajectory, LoadedTrajectory,
@@ -67,7 +65,6 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
         ..Default::default()
     };
     let agent_cfg = AgentConfig {
-        action_mode: args.action_mode.into(),
         step_limit: args.step_limit,
         cost_limit: args.cost_limit,
         keep_recent_observations: args.keep_recent_observations,
@@ -141,12 +138,7 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
     let model = create_model(model_cfg)?;
     let env: Box<dyn Environment> = Box::new(env_impl);
 
-    let human_input: Box<dyn HumanInput> = if args.human {
-        Box::new(CliHumanInput)
-    } else {
-        Box::new(NoopHumanInput)
-    };
-    let mut agent = Agent::with_hooks(model, env, agent_cfg, human_input, sink);
+    let mut agent = Agent::with_hooks(model, env, agent_cfg, sink);
 
     let run_outcome = match resumed {
         Some(r) => agent.resume(&task, r.messages, &r.model_stats).await,

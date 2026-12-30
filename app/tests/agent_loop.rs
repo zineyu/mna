@@ -4,14 +4,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use clap::Parser;
 use mini_nix_agent::agent::{
-    build_model_context, check_submission, ActionMode, Agent, AgentConfig, ExitStatus, HumanAction,
-    HumanInput, NoopEventSink,
+    build_model_context, check_submission, Agent, AgentConfig, ExitStatus,
 };
 use mini_nix_agent::cli::{Cli, Commands};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOutput, OutputChunkCallback};
-use mini_nix_agent::model::{
-    DeterministicModel, DeterministicModelConfig, DeterministicStep, Message, ToolCall,
-};
+use mini_nix_agent::model::{DeterministicModel, DeterministicStep, Message, Role, ToolCall};
 use mini_nix_agent::trajectory::save_trajectory;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -70,15 +67,6 @@ impl Environment for FakeEnv {
     }
 }
 
-fn det_model(outputs: Vec<&str>, cost_per_call: f64) -> Box<DeterministicModel> {
-    Box::new(DeterministicModel::new(DeterministicModelConfig {
-        model_name: "deterministic".to_string(),
-        outputs: outputs.into_iter().map(ToString::to_string).collect(),
-        steps: Vec::new(),
-        cost_per_call,
-    }))
-}
-
 fn det_steps_model(steps: Vec<DeterministicStep>, cost_per_call: f64) -> Box<DeterministicModel> {
     Box::new(DeterministicModel::from_steps(steps, cost_per_call))
 }
@@ -86,10 +74,14 @@ fn det_steps_model(steps: Vec<DeterministicStep>, cost_per_call: f64) -> Box<Det
 #[tokio::test]
 async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
     let tmp = TempDir::new().unwrap();
-    let model = det_model(
+    let model = det_steps_model(
         vec![
-            "Inspecting repo.\n```bash\nls -la\n```",
-            "Done.\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo 'All done!'\n```",
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "ls -la" })),
+            DeterministicStep::tool_call(
+                "c2",
+                "bash",
+                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo 'All done!'" }),
+            ),
         ],
         0.1,
     );
@@ -139,33 +131,55 @@ async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
 
 #[tokio::test]
 async fn agent_recovers_from_format_errors() {
-    let model = det_model(
+    let model = det_steps_model(
         vec![
-            "No code block here.",
-            "Two blocks:\n```bash\necho 1\n```\n```bash\necho 2\n```",
-            "Submitting.\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```",
+            DeterministicStep::text("No tool call here."),
+            DeterministicStep::tool_calls(
+                "Two calls",
+                vec![
+                    ToolCall {
+                        id: "m1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: json!({ "command": "echo 1" }),
+                    },
+                    ToolCall {
+                        id: "m2".to_string(),
+                        name: "bash".to_string(),
+                        arguments: json!({ "command": "echo 2" }),
+                    },
+                ],
+            ),
+            DeterministicStep::tool_call("s1", "submit", json!({ "summary": "done" })),
         ],
         0.0,
     );
-    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined(
-        "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n",
-        0,
-    ))]);
+    let (env, commands) = FakeEnv::new(vec![]);
 
     let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Test format errors").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
-    assert_eq!(commands.lock().unwrap().len(), 1);
-    assert!(agent.messages[3].content.contains("0 bash code block(s)"));
-    assert!(agent.messages[5].content.contains("2 bash code block(s)"));
+    assert!(commands.lock().unwrap().is_empty());
+    assert!(agent.messages[3]
+        .content
+        .contains("invoke exactly one tool call"));
+    assert!(agent.messages[5]
+        .content
+        .contains("exactly one tool call per turn"));
+    assert!(agent.messages[6]
+        .content
+        .contains("exactly one tool call per turn"));
 }
 
 #[tokio::test]
 async fn agent_recovers_from_timeout() {
-    let model = det_model(
+    let model = det_steps_model(
         vec![
-            "```bash\nsleep 10\n```",
-            "```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo recovered\n```",
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "sleep 10" })),
+            DeterministicStep::tool_call(
+                "c2",
+                "bash",
+                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo recovered" }),
+            ),
         ],
         0.0,
     );
@@ -193,11 +207,15 @@ async fn agent_recovers_from_timeout() {
 
 #[tokio::test]
 async fn agent_recovers_from_env_build_failed() {
-    let model = det_model(
+    let model = det_steps_model(
         vec![
-            "```bash\necho first\n```",
-            "```bash\necho fix\n```",
-            "```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo fixed\n```",
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "echo first" })),
+            DeterministicStep::tool_call("c2", "bash", json!({ "command": "echo fix" })),
+            DeterministicStep::tool_call(
+                "c3",
+                "bash",
+                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo fixed" }),
+            ),
         ],
         0.0,
     );
@@ -234,7 +252,13 @@ async fn agent_enforces_step_and_cost_limits() {
         step_limit: 1,
         ..Default::default()
     };
-    let model_step = det_model(vec!["```bash\necho 1\n```", "```bash\necho 2\n```"], 0.0);
+    let model_step = det_steps_model(
+        vec![
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "echo 1" })),
+            DeterministicStep::tool_call("c2", "bash", json!({ "command": "echo 2" })),
+        ],
+        0.0,
+    );
     let (env_step, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
     let mut agent_step = Agent::new(model_step, Box::new(env_step), cfg_step);
     let res_step = agent_step.run("Hit step limit").await.unwrap();
@@ -246,7 +270,13 @@ async fn agent_enforces_step_and_cost_limits() {
         cost_limit: 1.0,
         ..Default::default()
     };
-    let model_cost = det_model(vec!["```bash\necho 1\n```", "```bash\necho 2\n```"], 1.5);
+    let model_cost = det_steps_model(
+        vec![
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "echo 1" })),
+            DeterministicStep::tool_call("c2", "bash", json!({ "command": "echo 2" })),
+        ],
+        1.5,
+    );
     let (env_cost, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("1\n", 0))]);
     let mut agent_cost = Agent::new(model_cost, Box::new(env_cost), cfg_cost);
     let res_cost = agent_cost.run("Hit cost limit").await.unwrap();
@@ -261,10 +291,14 @@ async fn agent_truncates_long_output() {
         ..Default::default()
     };
     let long_output = format!("HEAD-{}-TAIL", "x".repeat(2000));
-    let model = det_model(
+    let model = det_steps_model(
         vec![
-            "```bash\ncat big.log\n```",
-            "```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```",
+            DeterministicStep::tool_call("c1", "bash", json!({ "command": "cat big.log" })),
+            DeterministicStep::tool_call(
+                "c2",
+                "bash",
+                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" }),
+            ),
         ],
         0.0,
     );
@@ -309,42 +343,6 @@ fn submission_ignores_stderr_and_hook_output() {
     assert!(check_submission(&marker_only_in_stderr).is_none());
 }
 
-struct ScriptedHumanInput {
-    actions: VecDeque<Option<HumanAction>>,
-}
-
-#[async_trait]
-impl HumanInput for ScriptedHumanInput {
-    async fn next_action(&mut self) -> anyhow::Result<Option<HumanAction>> {
-        Ok(self.actions.pop_front().unwrap_or(None))
-    }
-}
-
-#[tokio::test]
-async fn agent_human_input_executes_and_exits() {
-    let model = det_model(vec![], 0.0);
-    let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("hi\n", 0))]);
-    let human = ScriptedHumanInput {
-        actions: VecDeque::from([
-            Some(HumanAction::Execute("echo hi".to_string())),
-            Some(HumanAction::Exit("Exited by user.".to_string())),
-        ]),
-    };
-
-    let mut agent = Agent::with_hooks(
-        model,
-        Box::new(env),
-        AgentConfig::default(),
-        Box::new(human),
-        Arc::new(NoopEventSink),
-    );
-    let res = agent.run("Test human input").await.unwrap();
-    assert_eq!(res.exit_status, ExitStatus::UserExited);
-    assert_eq!(res.result, "Exited by user.");
-    assert_eq!(*commands.lock().unwrap(), vec!["echo hi"]);
-    assert_eq!(agent.messages[2].extra["source"], "human");
-}
-
 #[tokio::test]
 async fn agent_native_tool_calling_bash_and_submit_directly() {
     let model = det_steps_model(
@@ -356,14 +354,7 @@ async fn agent_native_tool_calling_bash_and_submit_directly() {
     );
     let (env, commands) = FakeEnv::new(vec![Ok(ExecOutput::from_combined("README.md\n", 0))]);
 
-    let mut agent = Agent::new(
-        model,
-        Box::new(env),
-        AgentConfig {
-            action_mode: ActionMode::Tools,
-            ..Default::default()
-        },
-    );
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Solve with tools").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert_eq!(res.result, "done summary");
@@ -371,58 +362,29 @@ async fn agent_native_tool_calling_bash_and_submit_directly() {
     assert!(agent
         .messages
         .iter()
-        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c1")));
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("c1")));
     assert!(agent
         .messages
         .iter()
-        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c2")));
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("c2")));
 }
 
 #[tokio::test]
-async fn agent_auto_mode_falls_back_to_text_blocks_and_tools_mode_enforces_tools() {
-    // Auto mode falls back to ```bash``` when model returns plain text.
-    let model_auto = det_model(
-        vec!["```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo fallback_ok\n```"],
-        0.0,
-    );
-    let (env_auto, _) = FakeEnv::new(vec![Ok(ExecOutput::from_combined(
-        "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\nfallback_ok\n",
-        0,
-    ))]);
-    let mut agent_auto = Agent::new(
-        model_auto,
-        Box::new(env_auto),
-        AgentConfig {
-            action_mode: ActionMode::Auto,
-            ..Default::default()
-        },
-    );
-    let res_auto = agent_auto.run("Auto fallback").await.unwrap();
-    assert_eq!(res_auto.exit_status, ExitStatus::Submitted);
-    assert!(res_auto.result.contains("fallback_ok"));
-
-    // Tools mode rejects plain text ```bash``` and requires a tool call.
-    let model_tools = det_steps_model(
+async fn agent_rejects_plain_text_and_requires_tool_call() {
+    let model = det_steps_model(
         vec![
             DeterministicStep::text("```bash\necho ignored\n```"),
             DeterministicStep::tool_call("t1", "submit", json!({ "summary": "used tool" })),
         ],
         0.0,
     );
-    let (env_tools, commands_tools) = FakeEnv::new(vec![]);
-    let mut agent_tools = Agent::new(
-        model_tools,
-        Box::new(env_tools),
-        AgentConfig {
-            action_mode: ActionMode::Tools,
-            ..Default::default()
-        },
-    );
-    let res_tools = agent_tools.run("Enforce tools").await.unwrap();
-    assert_eq!(res_tools.exit_status, ExitStatus::Submitted);
-    assert_eq!(res_tools.result, "used tool");
-    assert!(commands_tools.lock().unwrap().is_empty());
-    assert!(agent_tools.messages[3]
+    let (env, commands) = FakeEnv::new(vec![]);
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
+    let res = agent.run("Enforce tools").await.unwrap();
+    assert_eq!(res.exit_status, ExitStatus::Submitted);
+    assert_eq!(res.result, "used tool");
+    assert!(commands.lock().unwrap().is_empty());
+    assert!(agent.messages[3]
         .content
         .contains("invoke exactly one tool call"));
 }
@@ -451,25 +413,18 @@ async fn agent_rejects_multiple_tool_calls_with_paired_tool_responses() {
         0.0,
     );
     let (env, commands) = FakeEnv::new(vec![]);
-    let mut agent = Agent::new(
-        model,
-        Box::new(env),
-        AgentConfig {
-            action_mode: ActionMode::Tools,
-            ..Default::default()
-        },
-    );
+    let mut agent = Agent::new(model, Box::new(env), AgentConfig::default());
     let res = agent.run("Multiple tool calls").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert!(commands.lock().unwrap().is_empty());
     assert!(agent
         .messages
         .iter()
-        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("m1")));
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("m1")));
     assert!(agent
         .messages
         .iter()
-        .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("m2")));
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("m2")));
 }
 
 #[test]
@@ -479,11 +434,11 @@ fn context_folding_folds_old_observations_and_preserves_recent_and_messages() {
         "a".repeat(900)
     );
     let messages = vec![
-        Message::text("system", "sys", 0.0),
-        Message::text("user", "task", 1.0),
-        Message::text("assistant", "step1", 2.0),
+        Message::text(Role::System, "sys", 0.0),
+        Message::text(Role::User, "task", 1.0),
+        Message::text(Role::Assistant, "step1", 2.0),
         Message {
-            role: "tool".to_string(),
+            role: Role::Tool,
             content: long_body.clone(),
             timestamp: 3.0,
             tool_calls: Vec::new(),
@@ -491,10 +446,10 @@ fn context_folding_folds_old_observations_and_preserves_recent_and_messages() {
             tool_name: Some("bash".to_string()),
             extra: Default::default(),
         },
-        Message::text("assistant", "step2", 4.0),
-        Message::text("user", long_body.clone(), 5.0),
-        Message::text("assistant", "step3", 6.0),
-        Message::text("user", long_body.clone(), 7.0),
+        Message::text(Role::Assistant, "step2", 4.0),
+        Message::text(Role::User, long_body.clone(), 5.0),
+        Message::text(Role::Assistant, "step3", 6.0),
+        Message::text(Role::User, long_body.clone(), 7.0),
     ];
 
     let folded = build_model_context(&messages, 1, 600, 80);

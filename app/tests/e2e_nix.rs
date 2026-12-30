@@ -2,7 +2,8 @@ use std::process::Command;
 
 use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig};
-use mini_nix_agent::model::{DeterministicModel, DeterministicModelConfig};
+use mini_nix_agent::model::{DeterministicModel, DeterministicStep};
+use serde_json::json;
 use tempfile::TempDir;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -59,19 +60,30 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     assert!(resolved.agent_flake_nix.ends_with("flake.nix"));
     let flake_path_str = resolved.agent_flake_nix.display().to_string();
 
-    let model = Box::new(DeterministicModel::new(DeterministicModelConfig {
-        model_name: "deterministic".to_string(),
-        outputs: vec![
-            "Check merged env.\n```bash\necho \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\"\n```"
-                .to_string(),
-            format!(
-                "Add AGENT_EDITED_VAR to dedicated flake.nix.\n```bash\npython3 -c \"from pathlib import Path; p=Path('{flake_path_str}'); p.write_text(p.read_text().replace('PAGER = \\\"cat\\\";', 'PAGER = \\\"cat\\\";\\n            AGENT_EDITED_VAR = \\\"updated_on_the_fly\\\";', 1))\"\n```"
+    let model = Box::new(DeterministicModel::from_steps(
+        vec![
+            DeterministicStep::tool_call(
+                "c1",
+                "bash",
+                json!({ "command": "echo \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\"" }),
             ),
-            "Verify updated flake shell and submit.\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"\n```"
-                .to_string(),
+            DeterministicStep::tool_call(
+                "c2",
+                "bash",
+                json!({
+                    "command": format!(
+                        "python3 -c \"from pathlib import Path; p=Path('{flake_path_str}'); p.write_text(p.read_text().replace('PAGER = \\\"cat\\\";', 'PAGER = \\\"cat\\\";\\n            AGENT_EDITED_VAR = \\\"updated_on_the_fly\\\";', 1))\""
+                    )
+                }),
+            ),
+            DeterministicStep::tool_call(
+                "c3",
+                "bash",
+                json!({ "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"" }),
+            ),
         ],
-        ..Default::default()
-    }));
+        0.0,
+    ));
 
     let mut agent = Agent::new(model, Box::new(nix_env), AgentConfig::default());
     let res = agent

@@ -1,6 +1,6 @@
 # mini-nix-agent
 
-一个使用 **Rust** 编写的极简 `mini-swe-agent` 实现：**不再使用 YAML 配置环境**，而是直接用 **Nix Flake (`flake.nix`)** 管理默认 Shell，按 **git project** 维度在 `mini-nix-agent` 自己的目录中维护专有的 `flake.nix`，在运行时自动将其与目标项目的 `flake.nix` devShell **合并**作为最终执行环境，并在系统提示词中给出专有 `flake.nix` 的确切路径，允许 Agent 随时编辑。
+一个使用 **Rust** 编写的极简 `agent` 实现
 
 ## 核心特性
 

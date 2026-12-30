@@ -1281,7 +1281,6 @@ dependencies = [
  "mini-nix-agent-env",
  "mini-nix-agent-model",
  "minijinja",
- "regex",
  "serde",
  "serde_json",
  "tokio",

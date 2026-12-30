@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-use mini_nix_agent_model::{Message, ModelStats, ToolCall};
+use mini_nix_agent_model::{Message, ModelStats, Role, ToolCall};
 
 use crate::{LoadedTrajectory, SessionSummary};
 
@@ -126,7 +126,7 @@ impl SqliteTrajectoryStore {
                 params![
                     session_id,
                     seq as i64,
-                    message.role,
+                    message.role.as_str(),
                     message.content,
                     message.timestamp,
                     tool_calls_json,
@@ -220,35 +220,55 @@ impl SqliteTrajectoryStore {
             )
             .context("failed to prepare messages query")?;
 
-        let messages = stmt
+        let rows = stmt
             .query_map(params![session_id], |r| {
-                let role: String = r.get(0)?;
-                let content: String = r.get(1)?;
-                let timestamp: f64 = r.get(2)?;
-                let tool_calls_json: Option<String> = r.get(3)?;
-                let tool_call_id: Option<String> = r.get(4)?;
-                let tool_name: Option<String> = r.get(5)?;
-                let extra_json: Option<String> = r.get(6)?;
-                let tool_calls: Vec<ToolCall> = tool_calls_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                let extra = extra_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                Ok(Message {
-                    role,
-                    content,
-                    timestamp,
-                    tool_calls,
-                    tool_call_id,
-                    tool_name,
-                    extra,
-                })
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
             })
             .context("failed to query session messages")?
             .collect::<std::result::Result<Vec<_>, _>>()
+            .context("failed to decode session messages")?;
+
+        let messages = rows
+            .into_iter()
+            .map(
+                |(
+                    role,
+                    content,
+                    timestamp,
+                    tool_calls_json,
+                    tool_call_id,
+                    tool_name,
+                    extra_json,
+                )| {
+                    let role: Role = role.parse()?;
+                    let tool_calls: Vec<ToolCall> = tool_calls_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    let extra = extra_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    Ok::<_, anyhow::Error>(Message {
+                        role,
+                        content,
+                        timestamp,
+                        tool_calls,
+                        tool_call_id,
+                        tool_name,
+                        extra,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>>>()
             .context("failed to decode session messages")?;
 
         Ok(LoadedTrajectory {

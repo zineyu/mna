@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use mini_nix_agent_model::{Message, ModelStats};
+use mini_nix_agent_model::{Message, ModelStats, Role};
 
 use crate::LoadedTrajectory;
 
@@ -81,7 +81,7 @@ pub fn load_trajectory_json(path: &Path) -> Result<LoadedTrajectory> {
         .to_string();
     let task = messages
         .iter()
-        .find(|m| m.role == "user")
+        .find(|m| m.role == Role::User)
         .map(|m| m.content.clone())
         .unwrap_or_default();
 

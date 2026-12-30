@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use mini_nix_agent::model::{create_model, Message, ModelConfig, ToolCall, ToolDefinition};
+use mini_nix_agent::model::{create_model, Message, ModelConfig, Role, ToolCall, ToolDefinition};
 use serde_json::{json, Value};
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {
@@ -95,8 +95,8 @@ async fn openai_compatible_model_and_retry() {
     let res = model
         .query(
             &[
-                Message::text("system", "sys", 1.0),
-                Message::text("user", "hello", 2.0),
+                Message::text(Role::System, "sys", 1.0),
+                Message::text(Role::User, "hello", 2.0),
             ],
             &[],
         )
@@ -149,8 +149,8 @@ async fn anthropic_model_parsing_and_system_split() {
     let res = model
         .query(
             &[
-                Message::text("system", "sys prompt", 1.0),
-                Message::text("user", "do task", 2.0),
+                Message::text(Role::System, "sys prompt", 1.0),
+                Message::text(Role::User, "do task", 2.0),
             ],
             &[],
         )
@@ -224,9 +224,9 @@ async fn openai_tool_calling_round_trip() {
         }),
     }];
     let messages = vec![
-        Message::text("user", "list files", 1.0),
+        Message::text(Role::User, "list files", 1.0),
         Message {
-            role: "assistant".to_string(),
+            role: Role::Assistant,
             content: String::new(),
             timestamp: 2.0,
             tool_calls: vec![ToolCall {
@@ -239,7 +239,7 @@ async fn openai_tool_calling_round_trip() {
             extra: Default::default(),
         },
         Message {
-            role: "tool".to_string(),
+            role: Role::Tool,
             content: "/workspace\n".to_string(),
             timestamp: 3.0,
             tool_calls: Vec::new(),
@@ -309,8 +309,8 @@ async fn anthropic_tool_calling_and_prompt_caching_breakpoints_and_cached_tokens
     let resp = model
         .query(
             &[
-                Message::text("system", "stable system prompt", 1.0),
-                Message::text("user", "finish it", 2.0),
+                Message::text(Role::System, "stable system prompt", 1.0),
+                Message::text(Role::User, "finish it", 2.0),
             ],
             &tools,
         )
@@ -361,7 +361,7 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
     })
     .unwrap();
     openai
-        .query(&[Message::text("user", "hi", 1.0)], &[])
+        .query(&[Message::text(Role::User, "hi", 1.0)], &[])
         .await
         .unwrap();
     let openai_req = openai_handle.join().unwrap();
@@ -385,7 +385,7 @@ async fn temperature_omitted_by_default_and_anthropic_v1_not_duplicated() {
         ..Default::default()
     })
     .unwrap();
-    ant.query(&[Message::text("user", "hi", 1.0)], &[])
+    ant.query(&[Message::text(Role::User, "hi", 1.0)], &[])
         .await
         .unwrap();
     let ant_req = ant_handle.join().unwrap();
