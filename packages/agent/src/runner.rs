@@ -8,8 +8,10 @@ use serde_json::{json, Map, Value};
 use mini_nix_agent_env::{Environment, ExecError, ExecOptions, ExecOutput, OutputChunkCallback};
 use mini_nix_agent_model::{Message, Model, ModelResponse, ModelStats, Role, ToolCall};
 
+use tokio::sync::mpsc::UnboundedSender;
+
 use crate::config::{AgentConfig, AgentRunResult, ExitStatus, StepError};
-use crate::hooks::{AgentEvent, EventSink, NoopEventSink};
+use crate::events::AgentEvent;
 use crate::prompts;
 use crate::protocol::{builtin_tools, now_timestamp, truncate_output};
 
@@ -18,7 +20,7 @@ pub struct Agent {
     pub env: Box<dyn Environment>,
     pub config: AgentConfig,
     pub messages: Vec<Message>,
-    pub sink: Arc<dyn EventSink>,
+    events: Option<UnboundedSender<AgentEvent>>,
     task: String,
     start_time: Option<Instant>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
@@ -27,25 +29,28 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(model: Box<dyn Model>, env: Box<dyn Environment>, config: AgentConfig) -> Self {
-        Self::with_hooks(model, env, config, Arc::new(NoopEventSink))
-    }
-
-    pub fn with_hooks(
-        model: Box<dyn Model>,
-        env: Box<dyn Environment>,
-        config: AgentConfig,
-        sink: Arc<dyn EventSink>,
-    ) -> Self {
         Self {
             model,
             env,
             config,
             messages: Vec::new(),
-            sink,
+            events: None,
             task: String::new(),
             start_time: None,
             cancel: None,
             allow_lkg_fallback: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_events(mut self, events: UnboundedSender<AgentEvent>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(event);
         }
     }
 
@@ -85,9 +90,9 @@ impl Agent {
     fn push_message(&mut self, msg: Message) {
         let seq = self.messages.len();
         self.messages.push(msg);
-        self.sink.on_event(AgentEvent::MessageRecorded {
+        self.emit(AgentEvent::MessageRecorded {
             seq,
-            message: &self.messages[seq],
+            message: self.messages[seq].clone(),
         });
     }
 
@@ -198,9 +203,14 @@ impl Agent {
     }
 
     pub async fn execute_command(&mut self, action: &str) -> Result<ExecOutput, StepError> {
-        let sink = Arc::clone(&self.sink);
+        let events = self.events.clone();
         let chunk_cb: OutputChunkCallback = Arc::new(move |stream, chunk| {
-            sink.on_event(AgentEvent::OutputChunk { stream, chunk });
+            if let Some(tx) = &events {
+                let _ = tx.send(AgentEvent::OutputChunk {
+                    stream,
+                    chunk: chunk.to_string(),
+                });
+            }
         });
 
         let opts = ExecOptions {
@@ -251,7 +261,7 @@ impl Agent {
                 lkg_available: true,
             }) => {
                 self.allow_lkg_fallback = true;
-                self.sink.on_event(AgentEvent::EnvBuildFailed(&error));
+                self.emit(AgentEvent::EnvBuildFailed(error.clone()));
                 let mut extra = Map::new();
                 extra.insert("flake_source".into(), Value::String(source.as_str().into()));
                 extra.insert("flake_path".into(), Value::String(flake_path));
@@ -264,7 +274,7 @@ impl Agent {
             Err(err) => return Err(StepError::Fatal(err.into())),
         };
 
-        self.sink.on_event(AgentEvent::CommandFinished(&output));
+        self.emit(AgentEvent::CommandFinished(output.clone()));
         Ok(output)
     }
 
@@ -327,7 +337,7 @@ impl Agent {
             }
         };
         let stats = self.model.stats();
-        self.sink.on_event(AgentEvent::ModelStatsUpdated(&stats));
+        self.emit(AgentEvent::ModelStatsUpdated(stats));
         self.add_assistant_message(
             resp.content.clone(),
             resp.tool_calls.clone(),
@@ -366,7 +376,7 @@ impl Agent {
                         }
                     };
 
-                    self.sink.on_event(AgentEvent::CommandStart(&command));
+                    self.emit(AgentEvent::CommandStart(command.clone()));
                     let output = match self.execute_command(&command).await {
                         Ok(out) => out,
                         Err(StepError::NonTerminating(msg)) => {
@@ -413,8 +423,7 @@ impl Agent {
             let step_outcome: Result<Option<AgentRunResult>, StepError> = async {
                 let resp = self.query_model().await?;
                 if !resp.content.is_empty() || resp.tool_calls.is_empty() {
-                    self.sink
-                        .on_event(AgentEvent::AssistantResponse(&resp.content));
+                    self.emit(AgentEvent::AssistantResponse(resp.content.clone()));
                 }
                 if !resp.tool_calls.is_empty() {
                     return self.handle_tool_calls(&resp.tool_calls).await;
@@ -428,9 +437,9 @@ impl Agent {
             match step_outcome {
                 Ok(None) => {}
                 Ok(Some(res)) => {
-                    self.sink.on_event(AgentEvent::Finished {
+                    self.emit(AgentEvent::Finished {
                         exit_status: res.exit_status,
-                        result: &res.result,
+                        result: res.result.clone(),
                     });
                     return Ok(res);
                 }
@@ -438,9 +447,9 @@ impl Agent {
                     self.add_message(Role::User, msg, Map::new());
                 }
                 Err(StepError::Terminating(exit_status, msg)) => {
-                    self.sink.on_event(AgentEvent::Finished {
+                    self.emit(AgentEvent::Finished {
                         exit_status,
-                        result: &msg,
+                        result: msg.clone(),
                     });
                     return Ok(AgentRunResult {
                         exit_status,
@@ -453,8 +462,12 @@ impl Agent {
     }
 
     pub async fn run(&mut self, task: &str) -> Result<AgentRunResult> {
-        self.init_run(task)?;
-        self.run_loop().await
+        let outcome = match self.init_run(task) {
+            Ok(()) => self.run_loop().await,
+            Err(err) => Err(err),
+        };
+        self.events = None;
+        outcome
     }
 
     /// Resume a previously saved session from SQLite or a `.traj.json` file.
@@ -496,6 +509,8 @@ impl Agent {
             self.add_message(Role::User, msg.to_string(), Map::new());
         }
 
-        self.run_loop().await
+        let outcome = self.run_loop().await;
+        self.events = None;
+        outcome
     }
 }

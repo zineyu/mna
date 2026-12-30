@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use mini_nix_agent::agent::{Agent, AgentConfig, ExitStatus};
 use mini_nix_agent::env::{EnvInfo, Environment, ExecError, ExecOptions, ExecOutput};
-use mini_nix_agent::hooks::SqliteTrajectorySink;
+use mini_nix_agent::events::EventConsumer;
 use mini_nix_agent::model::{
     DeterministicModel, DeterministicStep, Message, ModelStats, Role, ToolCall,
 };
@@ -202,10 +202,14 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
     }
 
     let loaded = store.lock().unwrap().load_session("s-interrupted").unwrap();
-    let sink = Arc::new(SqliteTrajectorySink::new(
-        Arc::clone(&store),
-        "s-interrupted".to_string(),
-    ));
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let consumer = tokio::spawn(
+        EventConsumer::new(
+            false,
+            Some((Arc::clone(&store), "s-interrupted".to_string())),
+        )
+        .run(event_rx),
+    );
     let model = Box::new(DeterministicModel::from_steps(
         vec![
             DeterministicStep::text("unused step 0"),
@@ -214,12 +218,13 @@ async fn sqlite_resume_recovers_interrupted_tool_call_and_finishes() {
         0.1,
     ));
     let env = Box::new(StaticEnv::new(vec![]));
-    let mut agent = Agent::with_hooks(model, env, AgentConfig::default(), sink);
+    let mut agent = Agent::new(model, env, AgentConfig::default()).with_events(event_tx);
 
     let res = agent
         .resume(&loaded.task, None, loaded.messages, &loaded.model_stats)
         .await
         .unwrap();
+    consumer.await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert_eq!(res.result, "resumed ok");
 

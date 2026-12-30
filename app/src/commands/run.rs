@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use owo_colors::OwoColorize;
 
-use crate::agent::{Agent, AgentConfig, CompositeEventSink, EventSink, ExitStatus};
+use crate::agent::{Agent, AgentConfig, ExitStatus};
 use crate::cli::RunArgs;
 use crate::commands::resolve_db_path;
 use crate::env::{Environment, NixEnvironment};
-use crate::hooks::{CliEventSink, SqliteTrajectorySink};
+use crate::events::EventConsumer;
 use crate::model::{create_model, ModelConfig};
 use crate::trajectory::{
     generate_session_id, load_trajectory_json, save_trajectory, LoadedTrajectory,
@@ -174,23 +174,21 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
         None
     };
 
-    let mut sinks: Vec<Arc<dyn EventSink>> = Vec::new();
-    if !args.no_interactive {
-        sinks.push(Arc::new(CliEventSink::default()));
-    }
-    if let (Some(store_arc), Some(sid)) = (store.as_ref(), session_id.as_ref()) {
-        sinks.push(Arc::new(SqliteTrajectorySink::new(
-            Arc::clone(store_arc),
-            sid.clone(),
-        )));
-    }
-    let sink: Arc<dyn EventSink> = Arc::new(CompositeEventSink::new(sinks));
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let trajectory = match (store.as_ref(), session_id.as_ref()) {
+        (Some(store_arc), Some(sid)) => Some((Arc::clone(store_arc), sid.clone())),
+        _ => None,
+    };
+    let event_consumer =
+        tokio::spawn(EventConsumer::new(!args.no_interactive, trajectory).run(event_rx));
 
     let model = create_model(model_cfg)?;
     let env: Box<dyn Environment> = Box::new(env_impl);
     let cancel_rx = spawn_cancel_listener();
 
-    let mut agent = Agent::with_hooks(model, env, agent_cfg, sink).with_cancel(cancel_rx);
+    let mut agent = Agent::new(model, env, agent_cfg)
+        .with_events(event_tx)
+        .with_cancel(cancel_rx);
 
     let run_outcome = match resumed {
         Some(r) => {
@@ -200,6 +198,7 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
         }
         None => agent.run(&task).await,
     };
+    let _ = event_consumer.await;
 
     match run_outcome {
         Ok(run_res) => {
