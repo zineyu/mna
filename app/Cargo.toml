@@ -1,0 +1,32 @@
+[package]
+name = "mini-nix-agent"
+version.workspace = true
+edition.workspace = true
+description = "Minimal SWE agent using Nix as the default shell execution environment"
+default-run = "mini-nix-agent"
+
+[lib]
+name = "mini_nix_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mini-nix-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "mna"
+path = "src/bin/mna.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+owo-colors.workspace = true
+mini-nix-agent-agent.workspace = true
+mini-nix-agent-env.workspace = true
+mini-nix-agent-model.workspace = true
+mini-nix-agent-trajectory.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

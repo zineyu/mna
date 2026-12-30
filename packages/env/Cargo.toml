@@ -1,0 +1,9 @@
+[package]
+name = "mini-nix-agent-env"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

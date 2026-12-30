@@ -1,0 +1,10 @@
+[package]
+name = "mini-nix-agent-trajectory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+mini-nix-agent-agent.workspace = true
+mini-nix-agent-model.workspace = true

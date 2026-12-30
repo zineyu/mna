@@ -1,0 +1,8 @@
+pub mod cli;
+
+pub use mini_nix_agent_agent as agent;
+pub use mini_nix_agent_env as env;
+pub use mini_nix_agent_model as model;
+pub use mini_nix_agent_trajectory as trajectory;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
