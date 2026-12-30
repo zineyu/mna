@@ -1,46 +1,16 @@
 use std::io::{self, BufRead, Write};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use owo_colors::OwoColorize;
 
-use crate::agent::{Agent, AgentConfig, ExitStatus};
+use crate::agent::{Agent, ExitStatus};
 use crate::cli::RunArgs;
-use crate::commands::resolve_db_path;
+use crate::commands::{load_resume_target, resolve_db_path};
 use crate::env::{Environment, NixEnvironment};
 use crate::events::EventConsumer;
-use crate::model::{create_model, ModelConfig};
-use crate::trajectory::{
-    generate_session_id, load_trajectory_json, save_trajectory, LoadedTrajectory,
-    SqliteTrajectoryStore,
-};
-
-fn load_resume_target(
-    target: &str,
-    store: Option<&Arc<Mutex<SqliteTrajectoryStore>>>,
-    project_root: &str,
-) -> Result<LoadedTrajectory> {
-    let as_path = Path::new(target);
-    if as_path.is_file() {
-        return load_trajectory_json(as_path);
-    }
-    let store_arc = store.ok_or_else(|| {
-        anyhow!("cannot resume SQLite session '{target}' when --no-db is specified")
-    })?;
-    let guard = store_arc
-        .lock()
-        .map_err(|_| anyhow!("trajectory store mutex poisoned"))?;
-    let session_id = if target == "latest" {
-        guard
-            .latest_session_id(Some(project_root))?
-            .or(guard.latest_session_id(None)?)
-            .ok_or_else(|| anyhow!("no sessions found in SQLite store"))?
-    } else {
-        target.to_string()
-    };
-    guard.load_session(&session_id)
-}
+use crate::model::create_model;
+use crate::trajectory::{generate_session_id, save_trajectory, SqliteTrajectoryStore};
 
 async fn read_task_from_stdin() -> Result<String> {
     tokio::task::spawn_blocking(|| -> Result<String> {
@@ -79,45 +49,36 @@ fn spawn_cancel_listener() -> tokio::sync::watch::Receiver<bool> {
 
 #[allow(clippy::too_many_lines)]
 pub async fn execute(args: RunArgs) -> Result<i32> {
-    if args.cost_limit > 0.0
-        && args.input_cost_per_million == 0.0
-        && args.output_cost_per_million == 0.0
+    if args.tui {
+        return crate::tui::execute(args.into_tui_args()).await;
+    }
+
+    let common = &args.common;
+    if common.cost_limit > 0.0
+        && common.input_cost_per_million == 0.0
+        && common.output_cost_per_million == 0.0
     {
         eprintln!(
             "warning: --cost-limit is set to ${:.2} but token costs are 0; pass --input-cost-per-million/--output-cost-per-million to enforce cost limits",
-            args.cost_limit
+            common.cost_limit
         );
     }
 
-    let model_cfg = ModelConfig {
-        provider: args.provider,
-        model_name: args.model,
-        base_url: args.base_url,
-        api_key_env: args.api_key_env,
-        input_cost_per_million: args.input_cost_per_million,
-        cached_input_cost_per_million: args.cached_input_cost_per_million,
-        output_cost_per_million: args.output_cost_per_million,
-        prompt_caching: !args.no_prompt_cache,
-        ..Default::default()
-    };
-    let agent_cfg = AgentConfig {
-        step_limit: args.step_limit,
-        cost_limit: args.cost_limit,
-        ..Default::default()
-    };
+    let model_cfg = common.to_model_config();
+    let agent_cfg = common.to_agent_config();
 
-    let env_impl = NixEnvironment::new(args.nix.to_config());
+    let env_impl = NixEnvironment::new(common.nix.to_config());
     env_impl.ensure_and_resolve(None)?;
     let env_info = env_impl.env_info();
 
-    let store = if args.no_db {
+    let store = if common.no_db {
         None
     } else {
-        let db_path = resolve_db_path(args.db, args.nix.agent_dir.as_deref());
+        let db_path = resolve_db_path(common.db.clone(), common.nix.agent_dir.as_deref());
         Some(Arc::new(Mutex::new(SqliteTrajectoryStore::open(&db_path)?)))
     };
 
-    let resumed = match args.resume.as_deref() {
+    let resumed = match common.resume.as_deref() {
         Some(target) => Some(load_resume_target(
             target,
             store.as_ref(),
@@ -239,9 +200,9 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
                 println!("{}", run_res.result);
             }
 
-            if let Some(out_path) = args.output {
+            if let Some(out_path) = &common.output {
                 let saved = save_trajectory(
-                    &out_path,
+                    out_path,
                     &agent.messages,
                     &stats,
                     &env_info,
@@ -264,9 +225,9 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
                     let _ = guard.finish_session(sid, ExitStatus::Error.as_str(), &msg, &stats);
                 }
             }
-            if let Some(out_path) = args.output {
+            if let Some(out_path) = &common.output {
                 if let Ok(saved) = save_trajectory(
-                    &out_path,
+                    out_path,
                     &agent.messages,
                     &stats,
                     &env_info,

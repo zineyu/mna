@@ -31,9 +31,33 @@ impl EventConsumer {
                 handle_cli(&event, &mut streamed);
             }
             if let Some((store, session_id)) = &self.trajectory {
-                handle_trajectory(&event, store, session_id);
+                persist_trajectory_event(&event, store, session_id);
             }
         }
+    }
+}
+
+pub(crate) fn persist_trajectory_event(
+    event: &AgentEvent,
+    store: &Arc<Mutex<SqliteTrajectoryStore>>,
+    session_id: &str,
+) {
+    match event {
+        AgentEvent::MessageRecorded { seq, message } => {
+            if let Ok(store) = store.lock() {
+                if let Err(err) = store.append_message(session_id, *seq, message) {
+                    eprintln!("warning: failed to persist message {seq}: {err:#}");
+                }
+            }
+        }
+        AgentEvent::ModelStatsUpdated(stats) => {
+            if let Ok(store) = store.lock() {
+                if let Err(err) = store.update_stats(session_id, stats) {
+                    eprintln!("warning: failed to persist model stats: {err:#}");
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -91,29 +115,5 @@ fn handle_cli(event: &AgentEvent, streamed: &mut bool) {
         AgentEvent::MessageRecorded { .. }
         | AgentEvent::ModelStatsUpdated(_)
         | AgentEvent::Finished { .. } => {}
-    }
-}
-
-fn handle_trajectory(
-    event: &AgentEvent,
-    store: &Arc<Mutex<SqliteTrajectoryStore>>,
-    session_id: &str,
-) {
-    match event {
-        AgentEvent::MessageRecorded { seq, message } => {
-            if let Ok(store) = store.lock() {
-                if let Err(err) = store.append_message(session_id, *seq, message) {
-                    eprintln!("warning: failed to persist message {seq}: {err:#}");
-                }
-            }
-        }
-        AgentEvent::ModelStatsUpdated(stats) => {
-            if let Ok(store) = store.lock() {
-                if let Err(err) = store.update_stats(session_id, stats) {
-                    eprintln!("warning: failed to persist model stats: {err:#}");
-                }
-            }
-        }
-        _ => {}
     }
 }

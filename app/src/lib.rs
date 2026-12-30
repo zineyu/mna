@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod events;
+pub mod tui;
 
 pub use mini_nix_agent_agent as agent;
 pub use mini_nix_agent_env as env;

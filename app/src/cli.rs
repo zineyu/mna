@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
+use crate::agent::AgentConfig;
 use crate::env::NixEnvironmentConfig;
+use crate::model::ModelConfig;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -20,6 +22,8 @@ pub struct Cli {
 pub enum Commands {
     /// Run the SWE agent inside the merged Nix flake shell environment
     Run(Box<RunArgs>),
+    /// Launch the interactive terminal UI
+    Tui(Box<TuiArgs>),
     /// Inspect the resolved Nix flake shell and run a probe command
     ShellCheck(ShellCheckArgs),
     /// Ensure and show the dedicated per-project flake.nix path
@@ -80,10 +84,7 @@ impl NixShellArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct RunArgs {
-    /// Task prompt to execute (optional when resuming)
-    #[arg(short = 't', long)]
-    pub task: Option<String>,
+pub struct CommonRunArgs {
     /// Model name
     #[arg(
         short = 'm',
@@ -119,9 +120,6 @@ pub struct RunArgs {
     /// Maximum API cost in USD
     #[arg(long, default_value_t = 3.0)]
     pub cost_limit: f64,
-    /// Disable interactive UI
-    #[arg(long)]
-    pub no_interactive: bool,
     /// SQLite database path for incremental trajectory storage
     #[arg(long, env = "MINI_NIX_AGENT_DB")]
     pub db: Option<PathBuf>,
@@ -136,6 +134,63 @@ pub struct RunArgs {
     pub output: Option<PathBuf>,
     #[command(flatten)]
     pub nix: NixShellArgs,
+}
+
+impl CommonRunArgs {
+    pub(crate) fn to_model_config(&self) -> ModelConfig {
+        ModelConfig {
+            provider: self.provider.clone(),
+            model_name: self.model.clone(),
+            base_url: self.base_url.clone(),
+            api_key_env: self.api_key_env.clone(),
+            input_cost_per_million: self.input_cost_per_million,
+            cached_input_cost_per_million: self.cached_input_cost_per_million,
+            output_cost_per_million: self.output_cost_per_million,
+            prompt_caching: !self.no_prompt_cache,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn to_agent_config(&self) -> AgentConfig {
+        AgentConfig {
+            step_limit: self.step_limit,
+            cost_limit: self.cost_limit,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct TuiArgs {
+    /// Initial task prompt to execute on launch (optional)
+    #[arg(short = 't', long)]
+    pub task: Option<String>,
+    #[command(flatten)]
+    pub common: CommonRunArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Task prompt to execute (optional when resuming)
+    #[arg(short = 't', long)]
+    pub task: Option<String>,
+    /// Disable interactive UI
+    #[arg(long)]
+    pub no_interactive: bool,
+    /// Launch the interactive terminal UI
+    #[arg(long, conflicts_with = "no_interactive")]
+    pub tui: bool,
+    #[command(flatten)]
+    pub common: CommonRunArgs,
+}
+
+impl RunArgs {
+    pub(crate) fn into_tui_args(self) -> TuiArgs {
+        TuiArgs {
+            task: self.task,
+            common: self.common,
+        }
+    }
 }
 
 #[derive(Args, Debug)]

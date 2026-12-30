@@ -70,6 +70,11 @@ mini-nix-agent run \
   --pure \
   --agent-dir ~/.config/mini-nix-agent \
   -o run.traj.json
+
+# 启动基础交互式 TUI（支持多轮追问、实时流式输出、滚动与折叠、斜杠命令 /help）
+mini-nix-agent tui
+mini-nix-agent tui -t "Inspect the repo" --model gpt-4o
+mini-nix-agent run --tui -t "Inspect the repo"
 ```
 
 ## 测试与检查
