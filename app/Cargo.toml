@@ -21,6 +21,7 @@ path = "src/bin/mna.rs"
 anyhow.workspace = true
 clap.workspace = true
 owo-colors.workspace = true
+tokio.workspace = true
 mini-nix-agent-agent.workspace = true
 mini-nix-agent-env.workspace = true
 mini-nix-agent-model.workspace = true

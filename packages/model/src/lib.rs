@@ -1,14 +1,14 @@
-pub mod anthropic;
 pub mod deterministic;
-pub mod openai;
+pub mod genai_model;
 
 use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use genai::adapter::AdapterKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use anthropic::AnthropicModel;
 pub use deterministic::DeterministicModel;
-pub use openai::OpenAICompatibleModel;
+pub use genai_model::GenAiModel;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -35,8 +35,9 @@ pub struct ModelStats {
     pub cost: f64,
 }
 
-pub trait Model {
-    fn query(&mut self, messages: &[Message]) -> Result<ModelResponse>;
+#[async_trait]
+pub trait Model: Send {
+    async fn query(&mut self, messages: &[Message]) -> Result<ModelResponse>;
     fn stats(&self) -> ModelStats;
 }
 
@@ -49,8 +50,8 @@ pub fn compute_cost(
     (prompt_tokens as f64 * input_rate + completion_tokens as f64 * output_rate) / 1_000_000.0
 }
 
-pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
 fn default_provider() -> String {
@@ -78,6 +79,8 @@ pub struct ModelConfig {
     #[serde(default)]
     pub temperature: f64,
     #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
@@ -97,8 +100,6 @@ pub struct ModelConfig {
     pub outputs: Vec<String>,
     #[serde(default)]
     pub cost_per_call: f64,
-    #[serde(default)]
-    pub model_kwargs: Map<String, Value>,
 }
 
 impl Default for ModelConfig {
@@ -107,6 +108,7 @@ impl Default for ModelConfig {
             provider: default_provider(),
             model_name: default_model_name(),
             temperature: 0.0,
+            top_p: None,
             max_tokens: None,
             timeout: default_timeout(),
             max_retries: default_max_retries(),
@@ -117,7 +119,6 @@ impl Default for ModelConfig {
             api_key_env: None,
             outputs: Vec::new(),
             cost_per_call: 0.0,
-            model_kwargs: Map::new(),
         }
     }
 }
@@ -131,12 +132,16 @@ pub fn create_model(mut config: ModelConfig) -> Result<Box<dyn Model>> {
         };
     }
 
-    match config.provider.to_lowercase().as_str() {
-        "openai" | "openai_compatible" | "openai-compatible" => {
-            Ok(Box::new(OpenAICompatibleModel::new(config)?))
-        }
-        "anthropic" => Ok(Box::new(AnthropicModel::new(config)?)),
+    let provider = config.provider.trim().to_lowercase();
+    match provider.as_str() {
         "deterministic" => Ok(Box::new(DeterministicModel::new(config))),
-        other => Err(anyhow!("unsupported model provider: {other}")),
+        "openai_compatible" | "openai-compatible" => {
+            Ok(Box::new(GenAiModel::new(config, AdapterKind::OpenAI)?))
+        }
+        other => {
+            let adapter_kind = AdapterKind::from_lower_str(other)
+                .ok_or_else(|| anyhow!("unsupported model provider: {}", config.provider))?;
+            Ok(Box::new(GenAiModel::new(config, adapter_kind)?))
+        }
     }
 }

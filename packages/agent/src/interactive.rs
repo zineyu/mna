@@ -47,14 +47,16 @@ impl InteractiveAgent {
         Ok(line.trim_end_matches(&['\n', '\r'][..]).to_string())
     }
 
-    pub fn run(&mut self, task: &str) -> Result<AgentRunResult> {
+    pub async fn run(&mut self, task: &str) -> Result<AgentRunResult> {
         self.inner.init_run(task)?;
 
         loop {
-            let step_result = (|| -> Result<(), StepError> {
+            let step_result: Result<(), StepError> = async {
                 let content = if self.inner.config.mode == AgentMode::Human {
-                    let cmd = Self::prompt_line(&format!("{} ", "nix-bash>".yellow().bold()))
-                        .map_err(StepError::Fatal)?;
+                    let cmd = tokio::task::block_in_place(|| {
+                        Self::prompt_line(&format!("{} ", "nix-bash>".yellow().bold()))
+                    })
+                    .map_err(StepError::Fatal)?;
                     let trimmed = cmd.trim();
                     if matches!(trimmed, "/quit" | "/exit" | "q") {
                         return Err(StepError::Terminating(
@@ -68,7 +70,7 @@ impl InteractiveAgent {
                     self.inner.add_message("assistant", wrapped.clone(), extra);
                     wrapped
                 } else {
-                    let text = self.inner.query_model()?;
+                    let text = self.inner.query_model().await?;
                     Self::display_assistant(&text);
                     text
                 };
@@ -79,9 +81,11 @@ impl InteractiveAgent {
                     println!("{}", "--- Pending Nix Command ---".yellow().bold());
                     println!("{action}");
                     loop {
-                        let choice = Self::prompt_line(
-                            "[Enter]=run, y=yolo, s=skip, !cmd=run custom, q=quit > ",
-                        )
+                        let choice = tokio::task::block_in_place(|| {
+                            Self::prompt_line(
+                                "[Enter]=run, y=yolo, s=skip, !cmd=run custom, q=quit > ",
+                            )
+                        })
                         .map_err(StepError::Fatal)?;
                         let trimmed = choice.trim();
                         if trimmed.is_empty() {
@@ -93,8 +97,10 @@ impl InteractiveAgent {
                             break;
                         }
                         if trimmed.eq_ignore_ascii_case("s") {
-                            let feedback = Self::prompt_line("Feedback for agent: ")
-                                .map_err(StepError::Fatal)?;
+                            let feedback = tokio::task::block_in_place(|| {
+                                Self::prompt_line("Feedback for agent: ")
+                            })
+                            .map_err(StepError::Fatal)?;
                             let msg = if feedback.trim().is_empty() {
                                 "Action skipped by user.".to_string()
                             } else {
@@ -111,7 +117,9 @@ impl InteractiveAgent {
                         if let Some(custom_cmd) = trimmed.strip_prefix('!') {
                             let custom_cmd = custom_cmd.trim();
                             if !custom_cmd.is_empty() {
-                                match self.inner.env.execute(custom_cmd, None, None) {
+                                match tokio::task::block_in_place(|| {
+                                    self.inner.env.execute(custom_cmd, None, None)
+                                }) {
                                     Ok(out) => Self::display_observation(&out),
                                     Err(err) => println!("{} {err}", "Error:".red().bold()),
                                 }
@@ -130,7 +138,8 @@ impl InteractiveAgent {
                     .record_observation(&output)
                     .map_err(StepError::Fatal)?;
                 Ok(())
-            })();
+            }
+            .await;
 
             match step_result {
                 Ok(()) => {}

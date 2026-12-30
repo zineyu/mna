@@ -11,7 +11,7 @@ pub use project_shell::{
     project_flake_path, project_slug_and_hash, DEFAULT_FLAKE_NIX,
 };
 
-pub trait Environment {
+pub trait Environment: Send + Sync {
     fn execute(
         &self,
         command: &str,

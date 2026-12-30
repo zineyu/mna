@@ -70,8 +70,8 @@ fn det_model(outputs: Vec<&str>, cost_per_call: f64) -> Box<DeterministicModel> 
     }))
 }
 
-#[test]
-fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
     let tmp = TempDir::new().unwrap();
     let model = det_model(
         vec![
@@ -92,7 +92,7 @@ fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
     ]);
 
     let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
-    let run_res = agent.run("Inspect the repo").unwrap();
+    let run_res = agent.run("Inspect the repo").await.unwrap();
     assert_eq!(run_res.exit_status, ExitStatus::Submitted);
     assert!(run_res.result.contains("All done!"));
     assert_eq!(
@@ -127,8 +127,8 @@ fn agent_prompt_exposes_editable_agent_flake_path_and_saves_trajectory() {
     assert_eq!(data["info"]["model_stats"]["n_calls"], 2);
 }
 
-#[test]
-fn agent_recovers_from_format_errors() {
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_recovers_from_format_errors() {
     let model = det_model(
         vec![
             "No code block here.",
@@ -143,15 +143,15 @@ fn agent_recovers_from_format_errors() {
     })]);
 
     let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
-    let res = agent.run("Test format errors").unwrap();
+    let res = agent.run("Test format errors").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert_eq!(commands.lock().unwrap().len(), 1);
     assert!(agent.messages[3].content.contains("0 bash code block(s)"));
     assert!(agent.messages[5].content.contains("2 bash code block(s)"));
 }
 
-#[test]
-fn agent_recovers_from_timeout() {
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_recovers_from_timeout() {
     let model = det_model(
         vec![
             "```bash\nsleep 10\n```",
@@ -172,7 +172,7 @@ fn agent_recovers_from_timeout() {
     ]);
 
     let mut agent = DefaultAgent::new(model, Box::new(env), AgentConfig::default());
-    let res = agent.run("Handle timeout").unwrap();
+    let res = agent.run("Handle timeout").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     assert!(res.result.contains("recovered"));
     assert!(agent.messages[3]
@@ -181,8 +181,8 @@ fn agent_recovers_from_timeout() {
     assert!(agent.messages[3].content.contains("partial log"));
 }
 
-#[test]
-fn agent_enforces_step_and_cost_limits() {
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_enforces_step_and_cost_limits() {
     let cfg_step = AgentConfig {
         step_limit: 1,
         ..Default::default()
@@ -193,7 +193,7 @@ fn agent_enforces_step_and_cost_limits() {
         returncode: 0,
     })]);
     let mut agent_step = DefaultAgent::new(model_step, Box::new(env_step), cfg_step);
-    let res_step = agent_step.run("Hit step limit").unwrap();
+    let res_step = agent_step.run("Hit step limit").await.unwrap();
     assert_eq!(res_step.exit_status, ExitStatus::LimitsExceeded);
     assert!(res_step.result.contains("Step limit reached"));
 
@@ -208,13 +208,13 @@ fn agent_enforces_step_and_cost_limits() {
         returncode: 0,
     })]);
     let mut agent_cost = DefaultAgent::new(model_cost, Box::new(env_cost), cfg_cost);
-    let res_cost = agent_cost.run("Hit cost limit").unwrap();
+    let res_cost = agent_cost.run("Hit cost limit").await.unwrap();
     assert_eq!(res_cost.exit_status, ExitStatus::LimitsExceeded);
     assert!(res_cost.result.contains("Cost limit reached"));
 }
 
-#[test]
-fn agent_truncates_long_output() {
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_truncates_long_output() {
     let cfg = AgentConfig {
         max_output_chars: 200,
         ..Default::default()
@@ -239,7 +239,7 @@ fn agent_truncates_long_output() {
     ]);
 
     let mut agent = DefaultAgent::new(model, Box::new(env), cfg);
-    let res = agent.run("Read big output").unwrap();
+    let res = agent.run("Read big output").await.unwrap();
     assert_eq!(res.exit_status, ExitStatus::Submitted);
     let obs = &agent.messages[3].content;
     assert!(obs.contains("HEAD-"));

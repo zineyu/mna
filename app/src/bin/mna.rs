@@ -1,9 +1,10 @@
 use clap::Parser;
 use mini_nix_agent::cli::{run_cli, Cli};
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let cli = Cli::parse();
-    match run_cli(cli) {
+    match run_cli(cli).await {
         Ok(code) => std::process::exit(code),
         Err(err) => {
             eprintln!("error: {err:#}");

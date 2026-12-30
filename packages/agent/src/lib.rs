@@ -285,7 +285,7 @@ impl DefaultAgent {
     }
 
     pub fn execute_command(&self, action: &str) -> Result<ExecOutput, StepError> {
-        let output = match self.env.execute(action, None, None) {
+        let output = match tokio::task::block_in_place(|| self.env.execute(action, None, None)) {
             Ok(out) => out,
             Err(ExecError::Timeout {
                 command,
@@ -331,25 +331,30 @@ impl DefaultAgent {
         Ok(())
     }
 
-    pub fn query_model(&mut self) -> Result<String, StepError> {
+    pub async fn query_model(&mut self) -> Result<String, StepError> {
         if let Err((status, msg)) = self.check_limits() {
             return Err(StepError::Terminating(status, msg));
         }
-        let resp = self.model.query(&self.messages).map_err(StepError::Fatal)?;
+        let resp = self
+            .model
+            .query(&self.messages)
+            .await
+            .map_err(StepError::Fatal)?;
         self.add_message("assistant", resp.content.clone(), resp.extra);
         Ok(resp.content)
     }
 
-    pub fn run(&mut self, task: &str) -> Result<AgentRunResult> {
+    pub async fn run(&mut self, task: &str) -> Result<AgentRunResult> {
         self.init_run(task)?;
         loop {
-            let result = (|| -> Result<(), StepError> {
-                let content = self.query_model()?;
+            let result: Result<(), StepError> = async {
+                let content = self.query_model().await?;
                 let action = self.parse_action(&content)?;
                 let output = self.execute_command(&action)?;
                 self.record_observation(&output).map_err(StepError::Fatal)?;
                 Ok(())
-            })();
+            }
+            .await;
 
             match result {
                 Ok(()) => {}

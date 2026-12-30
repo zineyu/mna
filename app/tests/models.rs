@@ -69,8 +69,8 @@ fn spawn_mock_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHand
     (url, handle)
 }
 
-#[test]
-fn openai_compatible_model_and_retry() {
+#[tokio::test]
+async fn openai_compatible_model_and_retry() {
     let (base_url, handle) = spawn_mock_server(vec![
         (503, r#"{"error":"temporary"}"#.to_string()),
         (
@@ -107,6 +107,7 @@ fn openai_compatible_model_and_retry() {
                 extra: Default::default(),
             },
         ])
+        .await
         .unwrap();
 
     let recorded = handle.join().unwrap();
@@ -132,8 +133,8 @@ fn openai_compatible_model_and_retry() {
     assert!((stats.cost - 0.007).abs() < 1e-9);
 }
 
-#[test]
-fn anthropic_model_parsing_and_system_split() {
+#[tokio::test]
+async fn anthropic_model_parsing_and_system_split() {
     let (base_url, handle) = spawn_mock_server(vec![(
         200,
         r#"{"content":[{"type":"text","text":"Checking."},{"type":"text","text":"```bash\npwd\n```"}],"usage":{"input_tokens":200,"output_tokens":100}}"#
@@ -166,6 +167,7 @@ fn anthropic_model_parsing_and_system_split() {
                 extra: Default::default(),
             },
         ])
+        .await
         .unwrap();
 
     let recorded = handle.join().unwrap();

@@ -9,16 +9,18 @@ edition = "2021"
 
 [workspace.dependencies]
 anyhow = "1"
+async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
+genai = "0.7"
 libc = "0.2"
 minijinja = "2"
 owo-colors = "4"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 mini-nix-agent-env = { path = "packages/env" }
 mini-nix-agent-model = { path = "packages/model" }
 mini-nix-agent-agent = { path = "packages/agent" }

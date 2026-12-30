@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use async_trait::async_trait;
 use serde_json::{json, Map};
 
 use crate::{Message, Model, ModelConfig, ModelResponse, ModelStats};
@@ -21,8 +22,9 @@ impl DeterministicModel {
     }
 }
 
+#[async_trait]
 impl Model for DeterministicModel {
-    fn query(&mut self, messages: &[Message]) -> Result<ModelResponse> {
+    async fn query(&mut self, messages: &[Message]) -> Result<ModelResponse> {
         let content = self
             .config
             .outputs

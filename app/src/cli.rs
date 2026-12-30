@@ -95,7 +95,7 @@ pub struct RunArgs {
         default_value = "gpt-4o"
     )]
     pub model: String,
-    /// Model provider (openai, anthropic, deterministic; inferred if omitted)
+    /// Model provider (genai adapter such as openai, anthropic, gemini, deepseek, ollama, or deterministic; inferred if omitted)
     #[arg(long, env = "MINI_NIX_AGENT_PROVIDER", default_value = "")]
     pub provider: String,
     /// Custom API base URL
@@ -163,7 +163,7 @@ pub struct ShellInitArgs {
     pub print: bool,
 }
 
-pub fn run_cli(cli: Cli) -> Result<i32> {
+pub async fn run_cli(cli: Cli) -> Result<i32> {
     match cli.command {
         Commands::ShellInit(args) => {
             let env = NixEnvironment::new(NixEnvironmentConfig {
@@ -275,13 +275,13 @@ pub fn run_cli(cli: Cli) -> Result<i32> {
 
             let task = match args.task {
                 Some(t) => t,
-                None => {
+                None => tokio::task::block_in_place(|| -> Result<String> {
                     print!("Task: ");
                     io::stdout().flush()?;
                     let mut buf = String::new();
                     io::stdin().lock().read_line(&mut buf)?;
-                    buf.trim().to_string()
-                }
+                    Ok(buf.trim().to_string())
+                })?,
             };
 
             let model = create_model(model_cfg)?;
@@ -289,13 +289,13 @@ pub fn run_cli(cli: Cli) -> Result<i32> {
 
             let (run_res, messages, stats, env_vars) = if !args.no_interactive && !args.yolo {
                 let mut agent = InteractiveAgent::new(model, env, agent_cfg);
-                let res = agent.run(&task)?;
+                let res = agent.run(&task).await?;
                 let stats = agent.inner.model.stats();
                 let env_vars = agent.inner.env.template_vars();
                 (res, agent.inner.messages, stats, env_vars)
             } else {
                 let mut agent = DefaultAgent::new(model, env, agent_cfg);
-                let res = agent.run(&task)?;
+                let res = agent.run(&task).await?;
                 let stats = agent.model.stats();
                 let env_vars = agent.env.template_vars();
                 (res, agent.messages, stats, env_vars)

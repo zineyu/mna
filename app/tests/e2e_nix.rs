@@ -5,9 +5,9 @@ use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig};
 use mini_nix_agent::model::{DeterministicModel, ModelConfig};
 use tempfile::TempDir;
 
-#[test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires live nix daemon"]
-fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
+async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     let agent_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
     let repo = std::fs::canonicalize(repo_tmp.path()).unwrap();
@@ -77,6 +77,7 @@ fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     let mut agent = DefaultAgent::new(model, Box::new(nix_env), AgentConfig::default());
     let res = agent
         .run("Update your dedicated flake.nix and verify")
+        .await
         .unwrap_or_else(|err| {
             let flake_now = std::fs::read_to_string(&resolved.agent_flake_nix).unwrap_or_default();
             panic!(

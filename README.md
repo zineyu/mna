@@ -53,6 +53,8 @@ mini-nix-agent shell-check --pure --cmd 'echo "PAGER=$PAGER"'
 
 ### 3. 运行 Agent
 
+模型请求通过 `genai` 统一发送，`--provider` 接受任意 `genai` adapter 名（`openai`、`anthropic`、`gemini`、`deepseek`、`ollama` 等），省略时按模型名推断。
+
 ```bash
 # OpenAI-compatible（默认读取 OPENAI_API_KEY / OPENAI_BASE_URL）
 export OPENAI_API_KEY="sk-..."
