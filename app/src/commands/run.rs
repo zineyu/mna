@@ -112,7 +112,11 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
     };
 
     let model = create_model(model_cfg)?;
-    let engine = AgentEngine::new(model, env, ToolRegistry::with_builtins(), agent_cfg);
+    let tools = std::env::current_exe().ok().map_or_else(
+        ToolRegistry::with_builtins,
+        ToolRegistry::with_shell_dispatcher,
+    );
+    let engine = AgentEngine::new(model, env, tools, agent_cfg);
     let mut controller = SessionController::new(engine, store);
 
     let follow_up = if let Some(target_raw) = common.resume.as_deref() {

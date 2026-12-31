@@ -22,7 +22,8 @@ pub struct ToolCall {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolMetadata {
-    Bash {
+    #[serde(alias = "bash")]
+    Shell {
         exit_code: i32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_warning: Option<String>,
@@ -30,8 +31,9 @@ pub enum ToolMetadata {
         truncated_stdout_bytes: usize,
         #[serde(default)]
         truncated_stderr_bytes: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submitted: bool,
     },
-    Submit,
     Generic {
         #[serde(default)]
         data: Value,
@@ -47,7 +49,7 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
-    pub fn bash(
+    pub fn shell(
         output: impl Into<String>,
         exit_code: i32,
         env_warning: Option<String>,
@@ -57,20 +59,33 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: exit_code != 0,
-            metadata: ToolMetadata::Bash {
+            metadata: ToolMetadata::Shell {
                 exit_code,
                 env_warning,
                 truncated_stdout_bytes,
                 truncated_stderr_bytes,
+                submitted: false,
             },
         }
     }
 
-    pub fn submit(output: impl Into<String>) -> Self {
+    pub fn shell_submitted(
+        output: impl Into<String>,
+        exit_code: i32,
+        env_warning: Option<String>,
+        truncated_stdout_bytes: usize,
+        truncated_stderr_bytes: usize,
+    ) -> Self {
         Self {
             output: output.into(),
-            is_error: false,
-            metadata: ToolMetadata::Submit,
+            is_error: exit_code != 0,
+            metadata: ToolMetadata::Shell {
+                exit_code,
+                env_warning,
+                truncated_stdout_bytes,
+                truncated_stderr_bytes,
+                submitted: true,
+            },
         }
     }
 
@@ -92,7 +107,7 @@ impl ToolResult {
 
     pub fn format_for_llm(&self) -> String {
         match &self.metadata {
-            ToolMetadata::Bash {
+            ToolMetadata::Shell {
                 exit_code,
                 env_warning,
                 ..
@@ -104,7 +119,7 @@ impl ToolResult {
                 };
                 format!("<returncode>{exit_code}</returncode>\n<output>\n{body}\n</output>\n")
             }
-            ToolMetadata::Submit | ToolMetadata::Generic { .. } => self.output.clone(),
+            ToolMetadata::Generic { .. } => self.output.clone(),
         }
     }
 }

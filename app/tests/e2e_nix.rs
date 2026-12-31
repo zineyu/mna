@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -67,12 +68,12 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     let model = Arc::new(DeterministicModel::from_steps(vec![
         DeterministicStep::tool_call(
             "c1",
-            "bash",
-            json!({ "command": "echo \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\"" }),
+            "shell",
+            json!({ "command": "echo \"BEFORE FLAKE=$FLAKE_ONLY PAGER=$PAGER\" && mna-tools --help >/dev/null && mna-env --field project_root" }),
         ),
         DeterministicStep::tool_call(
             "c2",
-            "bash",
+            "shell",
             json!({
                 "command": format!(
                     "python3 -c \"from pathlib import Path; p=Path('{flake_path_str}'); p.write_text(p.read_text().replace('PAGER = \\\"cat\\\";', 'PAGER = \\\"cat\\\";\\n            AGENT_EDITED_VAR = \\\"updated_on_the_fly\\\";', 1))\""
@@ -81,19 +82,19 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
         ),
         DeterministicStep::tool_call(
             "c3",
-            "bash",
+            "shell",
             json!({ "command": "echo \"AFTER FLAKE=$FLAKE_ONLY EDITED=$AGENT_EDITED_VAR\"" }),
         ),
-        DeterministicStep::tool_call("c4", "submit", json!({ "summary": "updated and verified" })),
+        DeterministicStep::tool_call(
+            "c4",
+            "shell",
+            json!({ "command": "echo '{\"summary\":\"updated and verified\"}' | mna-submit" }),
+        ),
     ]));
 
     let store = Arc::new(MemorySessionStore::new());
-    let engine = AgentEngine::new(
-        model,
-        Arc::new(nix_env),
-        ToolRegistry::with_builtins(),
-        AgentConfig::default(),
-    );
+    let tools = ToolRegistry::with_shell_dispatcher(PathBuf::from(env!("CARGO_BIN_EXE_mna")));
+    let engine = AgentEngine::new(model, Arc::new(nix_env), tools, AgentConfig::default());
     let mut ctrl = SessionController::new(engine, store);
     let res = ctrl
         .run_turn(
@@ -111,6 +112,7 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
         });
 
     assert_eq!(res.status, SessionStatus::Submitted);
+    assert_eq!(res.summary, "updated and verified");
     let msgs = &ctrl.session().unwrap().messages;
     let Message::System { content: sys, .. } = &msgs[0] else {
         panic!("expected system message");
@@ -123,6 +125,7 @@ async fn e2e_agent_merges_two_flakes_and_edits_own_flake_nix() {
     assert!(r1
         .output
         .contains("BEFORE FLAKE=from_project_flake PAGER=cat"));
+    assert!(r1.output.contains("\"ok\":true"));
     let Message::Tool { result: r3, .. } = &msgs[7] else {
         panic!("expected tool message");
     };

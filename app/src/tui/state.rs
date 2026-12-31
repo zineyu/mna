@@ -183,7 +183,7 @@ impl CommandEntry {
         let did_stream = self.streamed;
         self.finished = true;
         match &result.metadata {
-            ToolMetadata::Bash {
+            ToolMetadata::Shell {
                 exit_code,
                 env_warning,
                 ..
@@ -191,7 +191,7 @@ impl CommandEntry {
                 self.returncode = Some(*exit_code);
                 self.env_warning = env_warning.as_deref().map(sanitize_terminal_text);
             }
-            _ => {
+            ToolMetadata::Generic { .. } => {
                 self.returncode = Some(i32::from(result.is_error));
             }
         }
@@ -447,7 +447,7 @@ impl TuiState {
                 tool_name,
                 arguments,
             } => {
-                let label = if tool_name == "bash" {
+                let label = if tool_name == "shell" || tool_name == "bash" {
                     arguments
                         .get("command")
                         .and_then(Value::as_str)
@@ -541,7 +541,7 @@ impl TuiState {
                             )));
                     }
                     for tc in tool_calls {
-                        if tc.name == "bash" {
+                        if tc.name == "shell" || tc.name == "bash" {
                             let cmd = tc
                                 .arguments
                                 .get("command")
@@ -549,7 +549,7 @@ impl TuiState {
                                 .unwrap_or("");
                             let idx = self.entries.len();
                             self.entries.push(TimelineItem::new(TimelineEntry::Command(
-                                CommandEntry::new(Some(tc.id.clone()), "bash", cmd),
+                                CommandEntry::new(Some(tc.id.clone()), tc.name.clone(), cmd),
                             )));
                             pending_calls.insert(tc.id.clone(), idx);
                         }

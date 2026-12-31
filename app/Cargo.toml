@@ -31,6 +31,7 @@ mna-core.workspace = true
 mna-env.workspace = true
 mna-model.workspace = true
 mna-store.workspace = true
+mna-tools.workspace = true
 
 [dev-dependencies]
 libc.workspace = true

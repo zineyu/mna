@@ -4,18 +4,25 @@
 
 ## 架构概览
 
-工作区采用 6-crate 单向依赖分层：
+工作区采用 7-crate 单向依赖分层：
 
 ```text
-app (CLI / Headless / JSONL / Async TUI / TOML Config)
- ├── mna-agent   (AgentEngine, ToolRegistry, ContextPolicy, SessionController)
+app (CLI / Headless / JSONL / Async TUI / TOML Config / Multicall CLI)
+ ├── mna-agent   (AgentEngine, Single `shell` Tool, ContextPolicy, SessionController)
+ ├── mna-tools   (Shell-internal Unix CLIs: mna-submit, mna-tools, mna-env; JSON I/O + Pipe + --help)
  ├── mna-store   (Async SQLite Actor + JSON Codec)
  ├── mna-env     (ProjectLocator, Git-aware FlakeCache, DevEnvMerger, NixEnvironment)
  ├── mna-model   (Stateless Streaming genai Client + DeterministicModel)
  └── mna-core    (Tagged Message, ToolResult, SessionStatus, RuntimeEvent, SessionStore)
 ```
 
-- **强类型领域协议 (`core`)**：tagged enum `Message`、结构化 `ToolResult`（`ToolMetadata::Bash { exit_code, env_warning, .. }`）、统一 `SessionStatus`、`RuntimeEvent`（支持 `serde` JSONL 输出）与 `CancellationToken`。
+- **强类型领域协议 (`core`)**：tagged enum `Message`、结构化 `ToolResult`（`ToolMetadata::Shell { exit_code, env_warning, submitted, .. }`，兼容反序列化旧版 `bash`）、统一 `SessionStatus`、`RuntimeEvent`（支持 `serde` JSONL 输出）与 `CancellationToken`。
+- **单工具 + Shell 内 Unix CLI (`tools`)**：向模型**只暴露唯一一个 `shell` 工具**，其余工具均作为 Shell 内 `PATH` 上的 Unix 风格 CLI（通过 multicall 二进制软链自动注入），统一约定：
+  - 支持 **JSON 输入**（管道 `stdin` 或 `--json <JSON>`，可与命令行参数组合覆盖）。
+  - 输出 **JSON**（`stdout` 默认紧凑 JSON，`--pretty` 美化；错误为 `stderr` JSON 并返回非零退出码）。
+  - 支持 **Unix 管道**（`|` 串联传递数据，空/非 TTY `stdin` 不阻塞）。
+  - 全部提供 **`--help`**（含输入输出 schema 与管道示例）。
+  - 内置工具：`mna-submit`（完成任务并提交摘要）、`mna-tools`（列出/查询可用 CLI 与 schema）、`mna-env`（读取当前 Nix 环境快照）。也可通过 `mna tool <name> [args...]` 直接调用。
 - **无状态流式模型层 (`model`)**：`Model::generate(&self, ...)` 无内部可变统计状态，原生支持 `genai` SSE 流式文本/思考增量与重试通知；仅在 Anthropic adapter 上启用 `CacheControl::Ephemeral`。
 - **自治 Nix 环境层 (`env`)**：
   - 自动检测 `<project_root>/flake.nix`（git 跟踪使用 `git+file://`，未跟踪使用 `path:`）与 `<project_root>/.mna/flake.nix`（自动写入 `.gitignore` 为 `*`）。
@@ -30,10 +37,11 @@ app (CLI / Headless / JSONL / Async TUI / TOML Config)
 ### 构建与安装
 
 ```bash
-# 通过 flake 构建（生成 mna 二进制及 mna 符号链接）
+# 通过 flake 构建（生成 mna 二进制及 mna-submit/mna-tools/mna-env 符号链接）
 nix build .
 ./result/bin/mna --help
 ./result/bin/mna env init --print
+./result/bin/mna tool mna-tools --help
 ```
 
 ### 配置 (`config.toml`)

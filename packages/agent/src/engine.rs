@@ -213,7 +213,7 @@ impl AgentEngine {
 
             match tool.execute(&ctx, tc.arguments.clone()).await {
                 ToolExecution::Output(result) => {
-                    if let mna_core::ToolMetadata::Bash {
+                    if let mna_core::ToolMetadata::Shell {
                         env_warning: None, ..
                     } = &result.metadata
                     {
@@ -227,6 +227,12 @@ impl AgentEngine {
                     summary,
                     result,
                 } => {
+                    if let mna_core::ToolMetadata::Shell {
+                        env_warning: None, ..
+                    } = &result.metadata
+                    {
+                        Self::emit(events, RuntimeEvent::EnvHealthChanged(EnvHealth::Healthy));
+                    }
                     Self::commit_tool_result(session, store, events, &tc.id, &tc.name, result)
                         .await?;
                     finished = Some(TurnOutcome { status, summary });

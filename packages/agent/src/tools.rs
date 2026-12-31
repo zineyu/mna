@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -5,6 +7,10 @@ use mna_core::{
     CancellationToken, EnvHealth, RuntimeEvent, SessionStatus, ToolDefinition, ToolResult,
 };
 use mna_env::{Environment, ExecError, ExecOptions, OutputChunkCallback};
+use mna_tools::{
+    materialize_tool_bin_dir, read_submit_payload, resolve_tool_dispatcher, write_env_snapshot,
+    CliToolRegistry, ENV_SNAPSHOT_FILE, ENV_SUBMIT_FILE, ENV_TOOLS_BIN_INTERNAL,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -57,8 +63,13 @@ impl ToolRegistry {
 
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
-        reg.register(Arc::new(BashTool));
-        reg.register(Arc::new(SubmitTool));
+        reg.register(Arc::new(ShellTool::new()));
+        reg
+    }
+
+    pub fn with_shell_dispatcher(exe: PathBuf) -> Self {
+        let mut reg = Self::new();
+        reg.register(Arc::new(ShellTool::with_dispatcher(exe)));
         reg
     }
 
@@ -84,20 +95,81 @@ impl ToolRegistry {
     }
 }
 
-pub struct BashTool;
+pub struct ShellTool {
+    dispatcher_exe: Option<PathBuf>,
+    cli_tools: Vec<&'static str>,
+}
+
+impl ShellTool {
+    pub fn new() -> Self {
+        Self {
+            dispatcher_exe: resolve_tool_dispatcher(),
+            cli_tools: CliToolRegistry::with_builtins().names(),
+        }
+    }
+
+    pub fn with_dispatcher(exe: PathBuf) -> Self {
+        Self {
+            dispatcher_exe: Some(exe),
+            cli_tools: CliToolRegistry::with_builtins().names(),
+        }
+    }
+
+    fn prepare_control_env(
+        &self,
+        env: &dyn Environment,
+    ) -> anyhow::Result<(tempfile::TempDir, PathBuf, BTreeMap<String, String>)> {
+        let control_dir = tempfile::TempDir::new()?;
+        let submit_file = control_dir.path().join("submit.json");
+        let snapshot_file = control_dir.path().join("env_snapshot.json");
+        write_env_snapshot(&snapshot_file, &env.env_snapshot())?;
+
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert(
+            ENV_SUBMIT_FILE.to_string(),
+            submit_file.to_string_lossy().into_owned(),
+        );
+        extra_env.insert(
+            ENV_SNAPSHOT_FILE.to_string(),
+            snapshot_file.to_string_lossy().into_owned(),
+        );
+
+        if let Some(exe) = self.dispatcher_exe.as_deref().filter(|p| p.is_file()) {
+            let bin_dir = control_dir.path().join("bin");
+            materialize_tool_bin_dir(&bin_dir, exe, &self.cli_tools)?;
+            extra_env.insert(
+                ENV_TOOLS_BIN_INTERNAL.to_string(),
+                bin_dir.to_string_lossy().into_owned(),
+            );
+        }
+
+        Ok((control_dir, submit_file, extra_env))
+    }
+}
+
+impl Default for ShellTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait]
-impl Tool for BashTool {
+impl Tool for ShellTool {
     fn definition(&self) -> ToolDefinition {
+        let tool_list = self.cli_tools.join(", ");
         ToolDefinition {
-            name: "bash".to_string(),
-            description: "Execute a single non-interactive bash command inside the merged Nix flake shell environment.".to_string(),
+            name: "shell".to_string(),
+            description: format!(
+                "Execute a single non-interactive command inside the merged Nix flake shell environment. \
+                 All other agent tools ({tool_list}) are provided as Unix-style CLIs on PATH that support \
+                 JSON input (stdin pipe or --json), JSON output (stdout), piping (|), and --help."
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "The bash command to execute."
+                        "description": "The shell command (or pipeline) to execute."
                     }
                 },
                 "required": ["command"]
@@ -110,10 +182,16 @@ impl Tool for BashTool {
             Some(cmd) if !cmd.trim().is_empty() => cmd.to_string(),
             _ => {
                 return ToolExecution::Output(ToolResult::error(
-                    "Invalid arguments for `bash`: missing non-empty string field `command`.",
+                    "Invalid arguments for `shell`: missing non-empty string field `command`.",
                 ));
             }
         };
+
+        let (_control_dir, submit_file, extra_env) =
+            match self.prepare_control_env(ctx.env.as_ref()) {
+                Ok(prepared) => prepared,
+                Err(err) => return ToolExecution::Fatal(err),
+            };
 
         let events = ctx.events.clone();
         let call_id = ctx.call_id.clone();
@@ -136,13 +214,29 @@ impl Tool for BashTool {
             timeout,
             on_chunk: Some(chunk_cb),
             cancel: Some(ctx.cancel.clone()),
+            extra_env: Some(&extra_env),
         };
 
         match ctx.env.execute_streaming(&command, opts).await {
             Ok(out) => {
                 let combined = out.combined_output();
                 let body = truncate_output(&combined, ctx.max_output_chars);
-                ToolExecution::Output(ToolResult::bash(
+                if out.returncode == 0 {
+                    if let Ok(Some(payload)) = read_submit_payload(&submit_file) {
+                        return ToolExecution::Finish {
+                            status: payload.status,
+                            summary: payload.summary,
+                            result: ToolResult::shell_submitted(
+                                body,
+                                out.returncode,
+                                out.env_warning,
+                                out.truncated_stdout_bytes,
+                                out.truncated_stderr_bytes,
+                            ),
+                        };
+                    }
+                }
+                ToolExecution::Output(ToolResult::shell(
                     body,
                     out.returncode,
                     out.env_warning,
@@ -181,41 +275,6 @@ impl Tool for BashTool {
                 )))
             }
             Err(err) => ToolExecution::Fatal(err.into()),
-        }
-    }
-}
-
-pub struct SubmitTool;
-
-#[async_trait]
-impl Tool for SubmitTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "submit".to_string(),
-            description: "Finish the task once all changes are complete and verified, returning a concise summary.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "Concise summary of changes made and verification performed."
-                    }
-                },
-                "required": ["summary"]
-            }),
-        }
-    }
-
-    async fn execute(&self, _ctx: &ToolContext, arguments: Value) -> ToolExecution {
-        let summary = arguments
-            .get("summary")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        ToolExecution::Finish {
-            status: SessionStatus::Submitted,
-            summary,
-            result: ToolResult::submit("Task submission accepted."),
         }
     }
 }

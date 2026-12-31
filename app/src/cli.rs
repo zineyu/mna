@@ -31,6 +31,19 @@ pub enum Commands {
     Env(EnvArgs),
     /// List, inspect, export, or delete SQLite-stored agent sessions
     Sessions(SessionsArgs),
+    /// Run a built-in shell-internal Unix-style CLI tool (e.g. mna-submit, mna-tools, mna-env)
+    Tool(ToolCmdArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(disable_help_flag = true)]
+pub struct ToolCmdArgs {
+    /// Tool name to invoke (omit or pass --help to list available tools)
+    #[arg(value_name = "NAME")]
+    pub name: Option<String>,
+    /// Arguments forwarded verbatim to the CLI tool
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<std::ffi::OsString>,
 }
 
 #[derive(Args, Debug, Default, Clone)]

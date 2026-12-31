@@ -313,7 +313,7 @@ async fn openai_tool_calling_round_trip() {
         Message::tool(
             "prev_1",
             "bash",
-            ToolResult::bash("/workspace\n", 0, None, 0, 0),
+            ToolResult::shell("/workspace\n", 0, None, 0, 0),
             3.0,
         ),
     ];

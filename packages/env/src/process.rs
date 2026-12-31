@@ -17,6 +17,7 @@ pub struct ExecOptions<'a> {
     pub timeout: Option<u64>,
     pub on_chunk: Option<OutputChunkCallback>,
     pub cancel: Option<CancellationToken>,
+    pub extra_env: Option<&'a BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

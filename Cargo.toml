@@ -30,6 +30,7 @@ mna-core = { path = "packages/core" }
 mna-store = { path = "packages/store" }
 mna-env = { path = "packages/env" }
 mna-model = { path = "packages/model" }
+mna-tools = { path = "packages/tools" }
 mna-agent = { path = "packages/agent" }
 
 [workspace.lints.clippy]

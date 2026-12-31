@@ -31,7 +31,9 @@
           nativeCheckInputs = [pkgs.git];
 
           postInstall = ''
-            ln -s mna $out/bin/mna
+            ln -s mna $out/bin/mna-submit
+            ln -s mna $out/bin/mna-tools
+            ln -s mna $out/bin/mna-env
           '';
 
           meta = with pkgs.lib; {

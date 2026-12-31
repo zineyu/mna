@@ -614,6 +614,51 @@ async fn wrapper_script_preserves_bash_state_and_pure_in_shell_hook() {
     assert_eq!(out.stdout.trim(), "kept|two|hello:world|pure|0");
 }
 
+#[tokio::test]
+async fn wrapper_script_injects_tools_bin_into_path_and_unsets_internal_var() {
+    let tmp = TempDir::new().unwrap();
+    let tools_bin = tmp.path().join("tools-bin");
+    std::fs::create_dir_all(&tools_bin).unwrap();
+
+    let dev_env_path = tmp.path().join("dev-env.sh");
+    let hook_log = tmp.path().join("hook.log");
+    std::fs::write(&dev_env_path, render_dev_env_script(&DevEnvJson::default())).unwrap();
+
+    let cmd = r#"printf "%s|%s\n" "${PATH%%:*}" "${__MNA_TOOLS_BIN:-unset}""#;
+    let argv = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        WRAPPER_SCRIPT.to_string(),
+        "--".to_string(),
+        dev_env_path.display().to_string(),
+        cmd.to_string(),
+        hook_log.display().to_string(),
+        "bash".to_string(),
+        "1".to_string(),
+    ];
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    env.insert(
+        "__MNA_TOOLS_BIN".to_string(),
+        tools_bin.display().to_string(),
+    );
+    let out = run_process_group(
+        &argv,
+        cmd,
+        ProcessOptions {
+            cwd: tmp.path(),
+            env: &env,
+            timeout_secs: 5,
+            max_output_bytes: 64 * 1024,
+            on_chunk: None,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.returncode, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), format!("{}|unset", tools_bin.display()));
+}
+
 #[test]
 fn collect_flake_files_recurses_and_skips_agent_dir_and_explicit_flake_updates_fp() {
     let agent_tmp = TempDir::new().unwrap();

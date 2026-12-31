@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,12 +10,13 @@ use mna::core::{
 use mna::env::{Environment, ExecError, ExecOptions, ExecOutput};
 use mna::model::{DeterministicModel, DeterministicStep};
 use mna::store::{default_db_path, export_session_json, import_session_json, SqliteStore};
+use mna::tools::{write_submit_payload, SubmitPayload, ENV_SUBMIT_FILE};
 use serde_json::json;
 use tempfile::TempDir;
 
-struct StaticEnv;
+struct SubmitMockEnv;
 
-impl StaticEnv {
+impl SubmitMockEnv {
     fn snapshot() -> EnvSnapshot {
         EnvSnapshot {
             cwd: "/workspace".to_string(),
@@ -33,13 +35,30 @@ impl StaticEnv {
 }
 
 #[async_trait]
-impl Environment for StaticEnv {
+impl Environment for SubmitMockEnv {
     async fn execute_streaming(
         &self,
-        _command: &str,
-        _opts: ExecOptions<'_>,
+        command: &str,
+        opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
-        panic!("StaticEnv should not execute commands in this test")
+        assert!(command.contains("mna-submit"));
+        let submit_path = opts
+            .extra_env
+            .and_then(|e| e.get(ENV_SUBMIT_FILE))
+            .expect("MNA_SUBMIT_FILE should be provided");
+        write_submit_payload(
+            Path::new(submit_path),
+            &SubmitPayload {
+                status: SessionStatus::Submitted,
+                summary: "resumed ok".to_string(),
+                data: None,
+            },
+        )
+        .unwrap();
+        Ok(ExecOutput::from_combined(
+            "{\"ok\":true,\"tool\":\"mna-submit\",\"status\":\"submitted\",\"summary\":\"resumed ok\"}\n",
+            0,
+        ))
     }
 
     fn env_snapshot(&self) -> EnvSnapshot {
@@ -68,7 +87,7 @@ async fn session_controller_resumes_interrupted_tool_call_and_round_trips_json()
             completion_tokens: 5,
             cost_usd: 0.1,
         },
-        env: StaticEnv::snapshot(),
+        env: SubmitMockEnv::snapshot(),
         messages: vec![
             Message::system("sys", 1.0),
             Message::user("Resume me", 2.0),
@@ -78,7 +97,7 @@ async fn session_controller_resumes_interrupted_tool_call_and_round_trips_json()
                 Vec::new(),
                 vec![ToolCall {
                     id: "orphan_1".to_string(),
-                    name: "bash".to_string(),
+                    name: "shell".to_string(),
                     arguments: json!({ "command": "sleep 999" }),
                     thought_signatures: None,
                 }],
@@ -92,11 +111,15 @@ async fn session_controller_resumes_interrupted_tool_call_and_round_trips_json()
     store.create_session(&seeded).await.unwrap();
 
     let model = Arc::new(DeterministicModel::from_steps(vec![
-        DeterministicStep::tool_call("final_1", "submit", json!({ "summary": "resumed ok" })),
+        DeterministicStep::tool_call(
+            "final_1",
+            "shell",
+            json!({ "command": "mna-submit --summary 'resumed ok'" }),
+        ),
     ]));
     let engine = AgentEngine::new(
         model,
-        Arc::new(StaticEnv),
+        Arc::new(SubmitMockEnv),
         ToolRegistry::with_builtins(),
         AgentConfig::default(),
     );

@@ -1,0 +1,21 @@
+[package]
+name = "mna-tools"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mna-tool"
+path = "src/bin/mna_tool.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+mna-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

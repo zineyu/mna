@@ -48,17 +48,20 @@ if [ "$__mna_src_rc" -ne 0 ]; then
   cat "$__mna_hook_log" >&2
   exit "$__mna_src_rc"
 fi
+if [ -n "${__MNA_TOOLS_BIN:-}" ]; then
+  export PATH="$__MNA_TOOLS_BIN${PATH:+:$PATH}"
+fi
 if [ "$__mna_shell" = "bash" ] || [ "$(basename "$__mna_shell")" = "bash" ]; then
   (
     __mna_run_cmd="$__mna_cmd"
-    unset __mna_dev_env __mna_cmd __mna_hook_log __mna_shell __mna_pure __mna_src_rc __MNA_PURE
+    unset __mna_dev_env __mna_cmd __mna_hook_log __mna_shell __mna_pure __mna_src_rc __MNA_PURE __MNA_TOOLS_BIN
     unset -f __mna_cleanup
     set --
     eval -- "$__mna_run_cmd"
   )
   __mna_cmd_rc=$?
 else
-  unset __MNA_PURE
+  unset __MNA_PURE __MNA_TOOLS_BIN
   "$__mna_shell" -c "$__mna_cmd"
   __mna_cmd_rc=$?
 fi
@@ -838,11 +841,16 @@ impl NixEnvironment {
         env_warning: Option<String>,
         opts: ExecOptions<'_>,
     ) -> Result<ExecOutput, ExecError> {
-        let exec_env = self.host_env.filter(
+        let mut exec_env = self.host_env.filter(
             &self.config.keep_env,
             &self.config.scrub_env_patterns,
             self.config.pure,
         );
+        if let Some(extra) = opts.extra_env {
+            for (k, v) in extra {
+                exec_env.insert(k.clone(), v.clone());
+            }
+        }
         let hook_dir = tempfile::TempDir::new()?;
         let hook_log_path = hook_dir.path().join("hook.log");
         let pure_flag = if self.config.pure { "1" } else { "0" };

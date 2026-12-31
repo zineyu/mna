@@ -1661,6 +1661,7 @@ dependencies = [
  "mna-env",
  "mna-model",
  "mna-store",
+ "mna-tools",
  "owo-colors",
  "ratatui",
  "serde",
@@ -1680,8 +1681,10 @@ dependencies = [
  "mna-core",
  "mna-env",
  "mna-model",
+ "mna-tools",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
@@ -1743,6 +1746,18 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "mna-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "mna-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -50,7 +50,7 @@ mod tests {
                 vec!["sig1".to_string()],
                 vec![ToolCall {
                     id: "tc1".to_string(),
-                    name: "bash".to_string(),
+                    name: "shell".to_string(),
                     arguments: json!({ "command": "ls" }),
                     thought_signatures: Some(vec!["sig_tc".to_string()]),
                 }],
@@ -63,8 +63,8 @@ mod tests {
             ),
             Message::tool(
                 "tc1",
-                "bash",
-                ToolResult::bash("README.md\n", 0, None, 0, 0),
+                "shell",
+                ToolResult::shell("README.md\n", 0, None, 0, 0),
                 4.0,
             ),
         ];
@@ -80,26 +80,57 @@ mod tests {
 
         let raw: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(raw[0]["role"], "system");
-        assert_eq!(raw[3]["result"]["metadata"]["kind"], "bash");
+        assert_eq!(raw[3]["result"]["metadata"]["kind"], "shell");
         assert_eq!(raw[3]["result"]["metadata"]["exit_code"], 0);
+
+        let legacy = json!({
+            "output": "old output",
+            "is_error": false,
+            "metadata": {
+                "kind": "bash",
+                "exit_code": 0,
+                "truncated_stdout_bytes": 0,
+                "truncated_stderr_bytes": 0
+            }
+        });
+        let legacy_decoded: ToolResult = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            legacy_decoded.metadata,
+            ToolMetadata::Shell {
+                exit_code: 0,
+                env_warning: None,
+                truncated_stdout_bytes: 0,
+                truncated_stderr_bytes: 0,
+                submitted: false,
+            }
+        );
     }
 
     #[test]
     fn tool_result_format_for_llm() {
-        let ok = ToolResult::bash("hello\n", 0, None, 0, 0);
+        let ok = ToolResult::shell("hello\n", 0, None, 0, 0);
         assert_eq!(
             ok.format_for_llm(),
             "<returncode>0</returncode>\n<output>\nhello\n\n</output>\n"
         );
 
-        let warn = ToolResult::bash("ok", 1, Some("fallback active".to_string()), 0, 0);
+        let warn = ToolResult::shell("ok", 1, Some("fallback active".to_string()), 0, 0);
         let formatted = warn.format_for_llm();
         assert!(formatted.contains("<returncode>1</returncode>"));
         assert!(formatted.contains("[Environment Warning]\nfallback active"));
 
-        let submit = ToolResult::submit("done");
-        assert_eq!(submit.format_for_llm(), "done");
-        assert!(!submit.is_error);
+        let submitted = ToolResult::shell_submitted("{\"ok\":true}\n", 0, None, 0, 0);
+        assert!(!submitted.is_error);
+        assert!(submitted
+            .format_for_llm()
+            .contains("<returncode>0</returncode>"));
+        assert!(matches!(
+            submitted.metadata,
+            ToolMetadata::Shell {
+                submitted: true,
+                ..
+            }
+        ));
         assert!(warn.is_error);
     }
 

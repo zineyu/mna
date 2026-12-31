@@ -197,7 +197,7 @@ fn tui_state_applies_events_reasoning_truncates_and_scrolls() {
 
     state.apply_event(&RuntimeEvent::ToolCallStarted {
         call_id: "c1".to_string(),
-        tool_name: "bash".to_string(),
+        tool_name: "shell".to_string(),
         arguments: json!({ "command": "ls -la" }),
     });
     state.apply_event(&RuntimeEvent::ToolOutputDelta {
@@ -212,8 +212,8 @@ fn tui_state_applies_events_reasoning_truncates_and_scrolls() {
     });
     state.apply_event(&RuntimeEvent::ToolCallFinished {
         call_id: "c1".to_string(),
-        tool_name: "bash".to_string(),
-        result: ToolResult::bash("", 0, Some("using LKG shell".to_string()), 0, 0),
+        tool_name: "shell".to_string(),
+        result: ToolResult::shell("", 0, Some("using LKG shell".to_string()), 0, 0),
     });
 
     match &state.entries[2].entry {
@@ -234,7 +234,7 @@ fn tui_state_applies_events_reasoning_truncates_and_scrolls() {
     // Truncation keeps at most MAX_COMMAND_OUTPUT_LINES lines.
     state.apply_event(&RuntimeEvent::ToolCallStarted {
         call_id: "c3".to_string(),
-        tool_name: "bash".to_string(),
+        tool_name: "shell".to_string(),
         arguments: json!({ "command": "seq big" }),
     });
     let mut big = String::new();
@@ -336,7 +336,7 @@ fn tui_state_load_resumed_replays_structured_tool_results_and_reasoning() {
             Message::tool(
                 "tc1",
                 "bash",
-                ToolResult::bash("ok\n", 0, Some("fallback active".to_string()), 0, 0),
+                ToolResult::shell("ok\n", 0, Some("fallback active".to_string()), 0, 0),
                 3.0,
             ),
         ],
@@ -410,7 +410,7 @@ fn tui_renders_reasoning_env_health_and_caches_layout() {
     });
     state.apply_event(&RuntimeEvent::ToolCallStarted {
         call_id: "c1".to_string(),
-        tool_name: "bash".to_string(),
+        tool_name: "shell".to_string(),
         arguments: json!({ "command": "echo hello" }),
     });
     state.apply_event(&RuntimeEvent::ToolOutputDelta {

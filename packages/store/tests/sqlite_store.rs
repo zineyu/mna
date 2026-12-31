@@ -61,7 +61,7 @@ async fn sqlite_store_atomic_lifecycle_and_delete_cascade() {
         vec!["sig-turn".to_string()],
         vec![ToolCall {
             id: "tc-1".to_string(),
-            name: "bash".to_string(),
+            name: "shell".to_string(),
             arguments: json!({ "command": "cargo test" }),
             thought_signatures: Some(vec!["sig-tc".to_string()]),
         }],
@@ -84,8 +84,8 @@ async fn sqlite_store_atomic_lifecycle_and_delete_cascade() {
 
     let tool_msg = Message::tool(
         "tc-1",
-        "bash",
-        ToolResult::bash("ok\n", 0, Some("fallback warning".to_string()), 10, 0),
+        "shell",
+        ToolResult::shell("ok\n", 0, Some("fallback warning".to_string()), 10, 0),
         4.0,
     );
     store
@@ -102,17 +102,21 @@ async fn sqlite_store_atomic_lifecycle_and_delete_cascade() {
     assert_eq!(loaded.messages[3], tool_msg);
     match &loaded.messages[3] {
         Message::Tool { result, .. } => match &result.metadata {
-            ToolMetadata::Bash {
+            ToolMetadata::Shell {
                 exit_code,
                 env_warning,
                 truncated_stdout_bytes,
+                submitted,
                 ..
             } => {
                 assert_eq!(*exit_code, 0);
                 assert_eq!(env_warning.as_deref(), Some("fallback warning"));
                 assert_eq!(*truncated_stdout_bytes, 10);
+                assert!(!*submitted);
             }
-            other => panic!("expected bash metadata, got {other:?}"),
+            other @ ToolMetadata::Generic { .. } => {
+                panic!("expected shell metadata, got {other:?}")
+            }
         },
         other => panic!("expected tool message, got {other:?}"),
     }

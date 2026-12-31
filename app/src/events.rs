@@ -77,7 +77,7 @@ fn emit_tool(event: &RuntimeEvent, color: bool, tool_streamed: &mut bool) -> boo
             ..
         } => {
             *tool_streamed = false;
-            let header = if tool_name == "bash" {
+            let header = if tool_name == "shell" || tool_name == "bash" {
                 let cmd = arguments
                     .get("command")
                     .and_then(Value::as_str)
@@ -112,7 +112,7 @@ fn emit_tool(event: &RuntimeEvent, color: bool, tool_streamed: &mut bool) -> boo
         }
         RuntimeEvent::ToolCallFinished { result, .. } => {
             let did_stream = std::mem::replace(tool_streamed, false);
-            if let ToolMetadata::Bash {
+            if let ToolMetadata::Shell {
                 exit_code,
                 env_warning,
                 ..

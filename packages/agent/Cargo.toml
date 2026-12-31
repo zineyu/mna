@@ -8,11 +8,13 @@ anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 mna-core.workspace = true
 mna-env.workspace = true
 mna-model.workspace = true
+mna-tools.workspace = true
 
 [lints]
 workspace = true

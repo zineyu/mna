@@ -355,7 +355,7 @@ fn push_command_lines(lines: &mut Vec<Line<'static>>, cmd: &CommandEntry, collap
         Span::styled(" [running]", Style::default().fg(Color::Yellow))
     };
 
-    let prefix = if cmd.tool_name == "bash" {
+    let prefix = if cmd.tool_name == "shell" || cmd.tool_name == "bash" {
         "$ ".to_string()
     } else {
         format!("[{}] ", cmd.tool_name)
