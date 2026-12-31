@@ -1,7 +1,7 @@
 use clap::Parser;
-use mini_nix_agent::cli::{Cli, Commands};
-use mini_nix_agent::config::{load_layered_config, resolve_run_config};
-use mini_nix_agent::env::AGENT_FLAKE_DIR_NAME;
+use mna::cli::{Cli, Commands};
+use mna::config::{load_layered_config, resolve_run_config};
+use mna::env::AGENT_FLAKE_DIR_NAME;
 use tempfile::TempDir;
 
 #[test]
@@ -55,7 +55,7 @@ watch_files = ["rust-toolchain.toml"]
 
     let file_cfg = load_layered_config(agent_tmp.path(), repo_tmp.path()).unwrap();
     let parsed = Cli::try_parse_from([
-        "mini-nix-agent",
+        "mna",
         "run",
         "fix tests",
         "--model",

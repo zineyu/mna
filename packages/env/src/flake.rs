@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_FLAKE_NIX: &str = include_str!("../../../nix/default-flake.nix");
-pub const AGENT_FLAKE_DIR_NAME: &str = ".mini-nix-agent";
+pub const AGENT_FLAKE_DIR_NAME: &str = ".mna";
 pub const NO_DEVSHELL_SENTINEL: &str = "__MNA_NO_DEVSHELL__";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,22 +25,22 @@ pub fn canonicalize_lossy(path: &Path) -> PathBuf {
 }
 
 pub fn default_agent_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("MINI_NIX_AGENT_DIR") {
+    if let Ok(custom) = std::env::var("mna_DIR") {
         if !custom.trim().is_empty() {
             return PathBuf::from(custom);
         }
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("mini-nix-agent");
+            return PathBuf::from(xdg).join("mna");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".config").join("mini-nix-agent");
+            return PathBuf::from(home).join(".config").join("mna");
         }
     }
-    PathBuf::from(".mini-nix-agent")
+    PathBuf::from(".mna")
 }
 
 /// Detect the git repository root containing `cwd`.
@@ -186,7 +186,7 @@ pub fn project_flake_path(project_root: &Path) -> PathBuf {
 }
 
 /// Resolve the cache directory for materialized `dev-env` scripts.
-/// Keeps cache files outside `.mini-nix-agent/` so `path:` flake evaluation stays clean.
+/// Keeps cache files outside `.mna/` so `path:` flake evaluation stays clean.
 pub fn project_cache_dir(agent_dir: &Path, project_root: &Path) -> PathBuf {
     agent_dir
         .join("cache")
@@ -214,7 +214,7 @@ pub fn ensure_project_flake_file(
     }
 
     let content = format!(
-        "# Dedicated Nix flake for mini-nix-agent\n\
+        "# Dedicated Nix flake for mna\n\
          # Project root: {}\n\
          # You may edit this flake.nix to add inputs, packages, env vars, or shellHook commands.\n\
          # Changes take effect automatically on the next shell command.\n\n\

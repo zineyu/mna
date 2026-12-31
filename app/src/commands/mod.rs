@@ -25,7 +25,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
                 crate::tui::execute(TuiArgs::default()).await
             } else {
                 Err(anyhow!(
-                    "no subcommand provided in non-interactive mode; use `mini-nix-agent run <TASK>` or `--help`"
+                    "no subcommand provided in non-interactive mode; use `mna run <TASK>` or `--help`"
                 ))
             }
         }

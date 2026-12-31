@@ -1,5 +1,5 @@
 [package]
-name = "mini-nix-agent-agent"
+name = "mna-agent"
 version.workspace = true
 edition.workspace = true
 
@@ -10,9 +10,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-mini-nix-agent-core.workspace = true
-mini-nix-agent-env.workspace = true
-mini-nix-agent-model.workspace = true
+mna-core.workspace = true
+mna-env.workspace = true
+mna-model.workspace = true
 
 [lints]
 workspace = true

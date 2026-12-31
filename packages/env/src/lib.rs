@@ -7,9 +7,7 @@ pub mod process;
 
 use async_trait::async_trait;
 
-pub use mini_nix_agent_core::{
-    CancellationToken, EnvHealth, EnvSnapshot, FlakeSource, OutputStream,
-};
+pub use mna_core::{CancellationToken, EnvHealth, EnvSnapshot, FlakeSource, OutputStream};
 
 pub use cache::{
     clean_cache_dir, collect_flake_files, collect_project_flake_files, compute_agent_fingerprint,

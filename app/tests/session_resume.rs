@@ -1,18 +1,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mini_nix_agent::agent::{
-    AgentConfig, AgentEngine, ResumeTarget, SessionController, ToolRegistry,
-};
-use mini_nix_agent::core::{
+use mna::agent::{AgentConfig, AgentEngine, ResumeTarget, SessionController, ToolRegistry};
+use mna::core::{
     CancellationToken, EnvSnapshot, Message, SessionMetrics, SessionRecord, SessionStatus,
     SessionStore, ToolCall,
 };
-use mini_nix_agent::env::{Environment, ExecError, ExecOptions, ExecOutput};
-use mini_nix_agent::model::{DeterministicModel, DeterministicStep};
-use mini_nix_agent::store::{
-    default_db_path, export_session_json, import_session_json, SqliteStore,
-};
+use mna::env::{Environment, ExecError, ExecOptions, ExecOutput};
+use mna::model::{DeterministicModel, DeterministicStep};
+use mna::store::{default_db_path, export_session_json, import_session_json, SqliteStore};
 use serde_json::json;
 use tempfile::TempDir;
 

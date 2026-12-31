@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use mini_nix_agent_core::{
+use mna_core::{
     default_cost_rates, now_timestamp, CancellationToken, CostRates, EnvHealth, Message,
     RuntimeEvent, SessionMetrics, SessionRecord, SessionStatus, SessionStore, ToolCall, ToolResult,
 };
-use mini_nix_agent_env::Environment;
-use mini_nix_agent_model::{Model, ModelDelta, ModelError, ModelRequest, ModelResponse};
+use mna_env::Environment;
+use mna_model::{Model, ModelDelta, ModelError, ModelRequest, ModelResponse};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::config::AgentConfig;
@@ -213,7 +213,7 @@ impl AgentEngine {
 
             match tool.execute(&ctx, tc.arguments.clone()).await {
                 ToolExecution::Output(result) => {
-                    if let mini_nix_agent_core::ToolMetadata::Bash {
+                    if let mna_core::ToolMetadata::Bash {
                         env_warning: None, ..
                     } = &result.metadata
                     {

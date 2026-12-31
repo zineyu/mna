@@ -1619,105 +1619,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mini-nix-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clap",
- "crossterm",
- "futures-util",
- "libc",
- "mini-nix-agent-agent",
- "mini-nix-agent-core",
- "mini-nix-agent-env",
- "mini-nix-agent-model",
- "mini-nix-agent-store",
- "owo-colors",
- "ratatui",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml",
-]
-
-[[package]]
-name = "mini-nix-agent-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "mini-nix-agent-core",
- "mini-nix-agent-env",
- "mini-nix-agent-model",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "mini-nix-agent-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "mini-nix-agent-env"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "libc",
- "mini-nix-agent-core",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.27",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "mini-nix-agent-model"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures-util",
- "genai",
- "mini-nix-agent-core",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "mini-nix-agent-store"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "mini-nix-agent-core",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1743,6 +1644,105 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mna"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "crossterm",
+ "futures-util",
+ "libc",
+ "mna-agent",
+ "mna-core",
+ "mna-env",
+ "mna-model",
+ "mna-store",
+ "owo-colors",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+]
+
+[[package]]
+name = "mna-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "mna-core",
+ "mna-env",
+ "mna-model",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "mna-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "mna-env"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libc",
+ "mna-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "mna-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "genai",
+ "mna-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "mna-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "mna-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

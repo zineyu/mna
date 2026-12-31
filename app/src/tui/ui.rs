@@ -80,7 +80,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let line = Line::from(vec![
         Span::styled(
-            " mini-nix-agent ",
+            " mna ",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),

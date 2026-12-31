@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use mini_nix_agent_core::{
+use mna_core::{
     generate_session_id, now_timestamp, CancellationToken, Message, RuntimeEvent, SessionMetrics,
     SessionRecord, SessionStatus, SessionStore, ToolResult,
 };

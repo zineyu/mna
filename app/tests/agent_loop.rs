@@ -3,22 +3,22 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use clap::Parser;
-use mini_nix_agent::agent::{
+use mna::agent::{
     prepare_model_messages, AgentConfig, AgentEngine, ContextConfig, SessionBudget,
     SessionController, ToolRegistry, TurnBudget,
 };
-use mini_nix_agent::cli::{Cli, Commands, EnvSubcommand, OutputFormat, SessionsSubcommand};
-use mini_nix_agent::core::{
+use mna::cli::{Cli, Commands, EnvSubcommand, OutputFormat, SessionsSubcommand};
+use mna::core::{
     CancellationToken, CostRates, EnvSnapshot, FlakeSource, MemorySessionStore, Message,
     SessionStatus, SessionStore, TokenUsage, ToolCall, ToolResult,
 };
-use mini_nix_agent::env::{Environment, ExecError, ExecOptions, ExecOutput};
-use mini_nix_agent::model::{DeterministicModel, DeterministicStep};
-use mini_nix_agent::store::{export_session_json, import_session_json};
+use mna::env::{Environment, ExecError, ExecOptions, ExecOutput};
+use mna::model::{DeterministicModel, DeterministicStep};
+use mna::store::{export_session_json, import_session_json};
 use serde_json::json;
 use tempfile::TempDir;
 
-const FAKE_AGENT_FLAKE: &str = "/workspace/.mini-nix-agent/flake.nix";
+const FAKE_AGENT_FLAKE: &str = "/workspace/.mna/flake.nix";
 
 struct FakeEnv {
     responses: Mutex<VecDeque<Result<ExecOutput, ExecError>>>,
@@ -459,7 +459,7 @@ async fn agent_truncates_long_output_and_rejects_plain_text() {
 
 #[test]
 fn cli_parses_new_subcommands_and_rejects_removed_flags() {
-    let parsed = Cli::try_parse_from(["mini-nix-agent", "run", "hi", "--format", "jsonl"])
+    let parsed = Cli::try_parse_from(["mna", "run", "hi", "--format", "jsonl"])
         .expect("run with positional task and --format should parse");
     match parsed.command {
         Some(Commands::Run(args)) => {
@@ -469,19 +469,19 @@ fn cli_parses_new_subcommands_and_rejects_removed_flags() {
         other => panic!("expected Run command, got {other:?}"),
     }
 
-    let env_clean = Cli::try_parse_from(["mini-nix-agent", "env", "clean"]).unwrap();
+    let env_clean = Cli::try_parse_from(["mna", "env", "clean"]).unwrap();
     assert!(matches!(
         env_clean.command,
         Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Clean { .. })
     ));
 
-    let sess_del = Cli::try_parse_from(["mini-nix-agent", "sessions", "delete", "s-1"]).unwrap();
+    let sess_del = Cli::try_parse_from(["mna", "sessions", "delete", "s-1"]).unwrap();
     assert!(matches!(
         sess_del.command,
         Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::Delete { .. })
     ));
 
-    assert!(Cli::try_parse_from(["mini-nix-agent", "run", "hi", "--yolo"]).is_err());
-    assert!(Cli::try_parse_from(["mini-nix-agent", "run", "hi", "--tui"]).is_err());
-    assert!(Cli::try_parse_from(["mini-nix-agent", "shell-init"]).is_err());
+    assert!(Cli::try_parse_from(["mna", "run", "hi", "--yolo"]).is_err());
+    assert!(Cli::try_parse_from(["mna", "run", "hi", "--tui"]).is_err());
+    assert!(Cli::try_parse_from(["mna", "shell-init"]).is_err());
 }

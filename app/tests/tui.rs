@@ -1,16 +1,16 @@
 use std::fmt::Write as _;
 
 use clap::Parser;
-use mini_nix_agent::cli::{Cli, Commands, EnvSubcommand, OutputFormat, SessionsSubcommand};
-use mini_nix_agent::core::{
+use mna::cli::{Cli, Commands, EnvSubcommand, OutputFormat, SessionsSubcommand};
+use mna::core::{
     EnvHealth, EnvSnapshot, FlakeSource, Message, OutputStream, RuntimeEvent, SessionMetrics,
     SessionRecord, SessionStatus, ToolCall, ToolResult,
 };
-use mini_nix_agent::tui::input::InputState;
-use mini_nix_agent::tui::state::{
+use mna::tui::input::InputState;
+use mna::tui::state::{
     sanitize_terminal_text, RunPhase, TimelineEntry, TuiState, MAX_COMMAND_OUTPUT_LINES,
 };
-use mini_nix_agent::tui::ui;
+use mna::tui::ui;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::json;
@@ -20,7 +20,7 @@ fn fake_env_info() -> EnvSnapshot {
         cwd: "/workspace/my-repo".to_string(),
         project_root: "/workspace/my-repo".to_string(),
         is_git_project: true,
-        agent_flake_nix: "/workspace/my-repo/.mini-nix-agent/flake.nix".to_string(),
+        agent_flake_nix: "/workspace/my-repo/.mna/flake.nix".to_string(),
         project_flake_uri: "git+file:///workspace/my-repo".to_string(),
         devshell_attr: "default".to_string(),
         nix_pure: false,
@@ -45,10 +45,10 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 
 #[test]
 fn cli_parses_bare_tui_run_env_and_sessions_subcommands() {
-    let bare = Cli::try_parse_from(["mini-nix-agent"]).expect("bare cli should parse");
+    let bare = Cli::try_parse_from(["mna"]).expect("bare cli should parse");
     assert!(bare.command.is_none());
 
-    let tui_bare = Cli::try_parse_from(["mini-nix-agent", "tui"]).expect("tui should parse");
+    let tui_bare = Cli::try_parse_from(["mna", "tui"]).expect("tui should parse");
     match tui_bare.command {
         Some(Commands::Tui(args)) => {
             assert!(args.task.is_none());
@@ -58,7 +58,7 @@ fn cli_parses_bare_tui_run_env_and_sessions_subcommands() {
     }
 
     let tui_opts = Cli::try_parse_from([
-        "mini-nix-agent",
+        "mna",
         "tui",
         "hello",
         "--model",
@@ -75,7 +75,7 @@ fn cli_parses_bare_tui_run_env_and_sessions_subcommands() {
         other => panic!("expected Tui command, got {other:?}"),
     }
 
-    let run_cmd = Cli::try_parse_from(["mini-nix-agent", "run", "--format", "plain", "hi"])
+    let run_cmd = Cli::try_parse_from(["mna", "run", "--format", "plain", "hi"])
         .expect("run --format should parse");
     match run_cmd.command {
         Some(Commands::Run(args)) => {
@@ -86,37 +86,37 @@ fn cli_parses_bare_tui_run_env_and_sessions_subcommands() {
     }
 
     assert!(matches!(
-        Cli::try_parse_from(["mini-nix-agent", "env", "init", "--print"])
+        Cli::try_parse_from(["mna", "env", "init", "--print"])
             .unwrap()
             .command,
         Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Init { print: true, .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["mini-nix-agent", "env", "check", "--show-expr"])
+        Cli::try_parse_from(["mna", "env", "check", "--show-expr"])
             .unwrap()
             .command,
         Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Check { show_expr: true, .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["mini-nix-agent", "env", "clean"])
+        Cli::try_parse_from(["mna", "env", "clean"])
             .unwrap()
             .command,
         Some(Commands::Env(args)) if matches!(args.command, EnvSubcommand::Clean { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["mini-nix-agent", "sessions", "list", "--all"])
+        Cli::try_parse_from(["mna", "sessions", "list", "--all"])
             .unwrap()
             .command,
         Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::List { all: true, .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["mini-nix-agent", "sessions", "export", "s-1", "-o", "out.json"])
+        Cli::try_parse_from(["mna", "sessions", "export", "s-1", "-o", "out.json"])
             .unwrap()
             .command,
         Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::Export { .. })
     ));
     assert!(matches!(
-        Cli::try_parse_from(["mini-nix-agent", "sessions", "delete", "s-1"])
+        Cli::try_parse_from(["mna", "sessions", "delete", "s-1"])
             .unwrap()
             .command,
         Some(Commands::Sessions(args)) if matches!(args.command, SessionsSubcommand::Delete { .. })
@@ -392,7 +392,7 @@ fn tui_renders_reasoning_env_health_and_caches_layout() {
     let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
     term.draw(|f| ui::render(f, &mut state)).unwrap();
     let idle_text = buffer_text(&term);
-    assert!(idle_text.contains("mini-nix-agent"));
+    assert!(idle_text.contains("mna"));
     assert!(idle_text.contains("IDLE"));
 
     state.phase = RunPhase::Running;

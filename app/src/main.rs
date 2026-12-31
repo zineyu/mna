@@ -1,5 +1,5 @@
 use clap::Parser;
-use mini_nix_agent::cli::{run_cli, Cli};
+use mna::cli::{run_cli, Cli};
 
 #[tokio::main]
 async fn main() {

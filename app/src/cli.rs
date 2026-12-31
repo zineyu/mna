@@ -12,7 +12,7 @@ pub enum OutputFormat {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "mini-nix-agent",
+    name = "mna",
     version,
     about = "Minimal SWE agent powered by a per-project Nix flake.nix merged with the project's flake.nix."
 )]
@@ -39,7 +39,7 @@ pub struct NixShellArgs {
     #[arg(long)]
     pub cwd: Option<String>,
     /// Directory storing global config, cache, and default SQLite database
-    #[arg(long, env = "MINI_NIX_AGENT_DIR")]
+    #[arg(long, env = "mna_DIR")]
     pub agent_dir: Option<PathBuf>,
     /// Explicit path override for the dedicated agent flake.nix file or directory
     #[arg(long)]
@@ -70,13 +70,13 @@ pub struct NixShellArgs {
 #[derive(Args, Debug, Default, Clone)]
 pub struct CommonRunArgs {
     /// Model name (defaults to config or gpt-4o)
-    #[arg(short = 'm', long, env = "MINI_NIX_AGENT_MODEL")]
+    #[arg(short = 'm', long, env = "mna_MODEL")]
     pub model: Option<String>,
     /// Model provider (genai adapter such as openai, anthropic, gemini, deepseek, ollama; inferred if omitted)
-    #[arg(long, env = "MINI_NIX_AGENT_PROVIDER")]
+    #[arg(long, env = "mna_PROVIDER")]
     pub provider: Option<String>,
     /// Custom API base URL
-    #[arg(long, env = "MINI_NIX_AGENT_BASE_URL")]
+    #[arg(long, env = "mna_BASE_URL")]
     pub base_url: Option<String>,
     /// Environment variable name holding the API key
     #[arg(long)]
@@ -106,7 +106,7 @@ pub struct CommonRunArgs {
     #[arg(long)]
     pub wall_time_limit: Option<u64>,
     /// SQLite database path for incremental session storage
-    #[arg(long, env = "MINI_NIX_AGENT_DB")]
+    #[arg(long, env = "mna_DB")]
     pub db: Option<PathBuf>,
     /// Disable SQLite persistence (use in-memory store)
     #[arg(long)]
@@ -179,7 +179,7 @@ pub enum EnvSubcommand {
     Clean {
         #[arg(long)]
         cwd: Option<String>,
-        #[arg(long, env = "MINI_NIX_AGENT_DIR")]
+        #[arg(long, env = "mna_DIR")]
         agent_dir: Option<PathBuf>,
     },
 }
@@ -194,9 +194,9 @@ pub struct SessionsArgs {
 pub enum SessionsSubcommand {
     /// List stored sessions from SQLite (defaults to current project)
     List {
-        #[arg(long, env = "MINI_NIX_AGENT_DB")]
+        #[arg(long, env = "mna_DB")]
         db: Option<PathBuf>,
-        #[arg(long, env = "MINI_NIX_AGENT_DIR")]
+        #[arg(long, env = "mna_DIR")]
         agent_dir: Option<PathBuf>,
         /// Show sessions across all projects
         #[arg(long)]
@@ -207,9 +207,9 @@ pub enum SessionsSubcommand {
     /// Show details and messages of a stored session
     Show {
         id: String,
-        #[arg(long, env = "MINI_NIX_AGENT_DB")]
+        #[arg(long, env = "mna_DB")]
         db: Option<PathBuf>,
-        #[arg(long, env = "MINI_NIX_AGENT_DIR")]
+        #[arg(long, env = "mna_DIR")]
         agent_dir: Option<PathBuf>,
     },
     /// Export a stored session to JSON
@@ -217,17 +217,17 @@ pub enum SessionsSubcommand {
         id: String,
         #[arg(short = 'o', long)]
         output: PathBuf,
-        #[arg(long, env = "MINI_NIX_AGENT_DB")]
+        #[arg(long, env = "mna_DB")]
         db: Option<PathBuf>,
-        #[arg(long, env = "MINI_NIX_AGENT_DIR")]
+        #[arg(long, env = "mna_DIR")]
         agent_dir: Option<PathBuf>,
     },
     /// Delete a stored session from SQLite
     Delete {
         id: String,
-        #[arg(long, env = "MINI_NIX_AGENT_DB")]
+        #[arg(long, env = "mna_DB")]
         db: Option<PathBuf>,
-        #[arg(long, env = "MINI_NIX_AGENT_DIR")]
+        #[arg(long, env = "mna_DIR")]
         agent_dir: Option<PathBuf>,
     },
 }

@@ -4,10 +4,10 @@ pub mod config;
 pub mod events;
 pub mod tui;
 
-pub use mini_nix_agent_agent as agent;
-pub use mini_nix_agent_core as core;
-pub use mini_nix_agent_env as env;
-pub use mini_nix_agent_model as model;
-pub use mini_nix_agent_store as store;
+pub use mna_agent as agent;
+pub use mna_core as core;
+pub use mna_env as env;
+pub use mna_model as model;
+pub use mna_store as store;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

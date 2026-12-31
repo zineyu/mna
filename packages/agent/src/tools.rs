@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mini_nix_agent_core::{
+use mna_core::{
     CancellationToken, EnvHealth, RuntimeEvent, SessionStatus, ToolDefinition, ToolResult,
 };
-use mini_nix_agent_env::{Environment, ExecError, ExecOptions, OutputChunkCallback};
+use mna_env::{Environment, ExecError, ExecOptions, OutputChunkCallback};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 

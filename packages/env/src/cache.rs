@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use mini_nix_agent_core::{EnvHealth, FlakeSource};
+use mna_core::{EnvHealth, FlakeSource};
 
 use crate::dev_env::{validate_dev_env_json_store_paths, DevEnvJson};
 use crate::flake::{fingerprint_128_hex, ResolvedNixShell, AGENT_FLAKE_DIR_NAME};

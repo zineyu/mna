@@ -1,10 +1,10 @@
 use std::process::Command;
 use std::sync::Arc;
 
-use mini_nix_agent::agent::{AgentConfig, AgentEngine, SessionController, ToolRegistry};
-use mini_nix_agent::core::{CancellationToken, MemorySessionStore, Message, SessionStatus};
-use mini_nix_agent::env::{NixEnvironment, NixEnvironmentConfig, AGENT_FLAKE_DIR_NAME};
-use mini_nix_agent::model::{DeterministicModel, DeterministicStep};
+use mna::agent::{AgentConfig, AgentEngine, SessionController, ToolRegistry};
+use mna::core::{CancellationToken, MemorySessionStore, Message, SessionStatus};
+use mna::env::{NixEnvironment, NixEnvironmentConfig, AGENT_FLAKE_DIR_NAME};
+use mna::model::{DeterministicModel, DeterministicStep};
 use serde_json::json;
 use tempfile::TempDir;
 

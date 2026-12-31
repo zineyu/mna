@@ -198,7 +198,7 @@ impl SessionCtx {
 pub async fn execute(args: TuiArgs) -> Result<i32> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(anyhow!(
-            "TUI requires an interactive terminal (TTY); use `mini-nix-agent run <TASK>` instead"
+            "TUI requires an interactive terminal (TTY); use `mna run <TASK>` instead"
         ));
     }
 

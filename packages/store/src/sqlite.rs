@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::{mpsc, oneshot};
 
-use mini_nix_agent_core::{
+use mna_core::{
     now_timestamp, EnvSnapshot, Message, SessionMetrics, SessionRecord, SessionStatus,
     SessionStore, SessionSummary,
 };

@@ -2,10 +2,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use mini_nix_agent::core::{
-    CancellationToken, CostRates, Message, ToolCall, ToolDefinition, ToolResult,
-};
-use mini_nix_agent::model::{create_model, ModelConfig, ModelDelta, ModelRequest};
+use mna::core::{CancellationToken, CostRates, Message, ToolCall, ToolDefinition, ToolResult};
+use mna::model::{create_model, ModelConfig, ModelDelta, ModelRequest};
 use serde_json::{json, Value};
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {

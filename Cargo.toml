@@ -26,11 +26,11 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "io-util", "sync", "signal"] }
 tokio-util = "0.7"
 toml = "0.9"
-mini-nix-agent-core = { path = "packages/core" }
-mini-nix-agent-store = { path = "packages/store" }
-mini-nix-agent-env = { path = "packages/env" }
-mini-nix-agent-model = { path = "packages/model" }
-mini-nix-agent-agent = { path = "packages/agent" }
+mna-core = { path = "packages/core" }
+mna-store = { path = "packages/store" }
+mna-env = { path = "packages/env" }
+mna-model = { path = "packages/model" }
+mna-agent = { path = "packages/agent" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

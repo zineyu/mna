@@ -1,16 +1,16 @@
 [package]
-name = "mini-nix-agent"
+name = "mna"
 version.workspace = true
 edition.workspace = true
-description = "Minimal SWE agent using Nix as the default shell execution environment"
-default-run = "mini-nix-agent"
+description = "Minimal agent using Nix as the default shell execution environment"
+default-run = "mna"
 
 [lib]
-name = "mini_nix_agent"
+name = "mna"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mini-nix-agent"
+name = "mna"
 path = "src/main.rs"
 
 [dependencies]
@@ -26,11 +26,11 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
-mini-nix-agent-agent.workspace = true
-mini-nix-agent-core.workspace = true
-mini-nix-agent-env.workspace = true
-mini-nix-agent-model.workspace = true
-mini-nix-agent-store.workspace = true
+mna-agent.workspace = true
+mna-core.workspace = true
+mna-env.workspace = true
+mna-model.workspace = true
+mna-store.workspace = true
 
 [dev-dependencies]
 libc.workspace = true

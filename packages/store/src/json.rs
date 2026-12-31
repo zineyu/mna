@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use mini_nix_agent_core::SessionRecord;
+use mna_core::SessionRecord;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 

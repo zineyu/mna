@@ -1,10 +1,8 @@
-use mini_nix_agent_core::{
+use mna_core::{
     EnvSnapshot, Message, SessionMetrics, SessionRecord, SessionStatus, SessionStore, TokenUsage,
     ToolCall, ToolMetadata, ToolResult,
 };
-use mini_nix_agent_store::{
-    default_db_path, export_session_json, import_session_json, SqliteStore,
-};
+use mna_store::{default_db_path, export_session_json, import_session_json, SqliteStore};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -13,7 +11,7 @@ fn sample_env(root: &str) -> EnvSnapshot {
         cwd: root.to_string(),
         project_root: root.to_string(),
         is_git_project: true,
-        agent_flake_nix: format!("{root}/.mini-nix-agent/flake.nix"),
+        agent_flake_nix: format!("{root}/.mna/flake.nix"),
         project_flake_uri: "none".to_string(),
         devshell_attr: "default".to_string(),
         nix_pure: false,

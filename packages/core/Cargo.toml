@@ -1,5 +1,5 @@
 [package]
-name = "mini-nix-agent-core"
+name = "mna-core"
 version.workspace = true
 edition.workspace = true
 

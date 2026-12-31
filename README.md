@@ -1,4 +1,4 @@
-# mini-nix-agent
+# mna
 
 一个使用 **Rust** 编写的极简 Nix-native SWE Agent。
 
@@ -8,17 +8,17 @@
 
 ```text
 app (CLI / Headless / JSONL / Async TUI / TOML Config)
- ├── mini-nix-agent-agent   (AgentEngine, ToolRegistry, ContextPolicy, SessionController)
- ├── mini-nix-agent-store   (Async SQLite Actor + JSON Codec)
- ├── mini-nix-agent-env     (ProjectLocator, Git-aware FlakeCache, DevEnvMerger, NixEnvironment)
- ├── mini-nix-agent-model   (Stateless Streaming genai Client + DeterministicModel)
- └── mini-nix-agent-core    (Tagged Message, ToolResult, SessionStatus, RuntimeEvent, SessionStore)
+ ├── mna-agent   (AgentEngine, ToolRegistry, ContextPolicy, SessionController)
+ ├── mna-store   (Async SQLite Actor + JSON Codec)
+ ├── mna-env     (ProjectLocator, Git-aware FlakeCache, DevEnvMerger, NixEnvironment)
+ ├── mna-model   (Stateless Streaming genai Client + DeterministicModel)
+ └── mna-core    (Tagged Message, ToolResult, SessionStatus, RuntimeEvent, SessionStore)
 ```
 
 - **强类型领域协议 (`core`)**：tagged enum `Message`、结构化 `ToolResult`（`ToolMetadata::Bash { exit_code, env_warning, .. }`）、统一 `SessionStatus`、`RuntimeEvent`（支持 `serde` JSONL 输出）与 `CancellationToken`。
 - **无状态流式模型层 (`model`)**：`Model::generate(&self, ...)` 无内部可变统计状态，原生支持 `genai` SSE 流式文本/思考增量与重试通知；仅在 Anthropic adapter 上启用 `CacheControl::Ephemeral`。
 - **自治 Nix 环境层 (`env`)**：
-  - 自动检测 `<project_root>/flake.nix`（git 跟踪使用 `git+file://`，未跟踪使用 `path:`）与 `<project_root>/.mini-nix-agent/flake.nix`（自动写入 `.gitignore` 为 `*`）。
+  - 自动检测 `<project_root>/flake.nix`（git 跟踪使用 `git+file://`，未跟踪使用 `path:`）与 `<project_root>/.mna/flake.nix`（自动写入 `.gitignore` 为 `*`）。
   - 双 flake 独立求值 + `SHA-256` 指纹缓存（git-aware `git ls-files`），支持磁盘缓存 LRU 清理与 `mna env clean`。
   - Rust 侧合并 `PATH`、`env`、`bashFunctions`、`shellHook`，在单个 bash 会话中保留非导出变量、数组与函数。
   - LKG（Last-Known-Good）降级与自愈状态机完全内聚在 `NixEnvironment` 内部。
@@ -30,15 +30,15 @@ app (CLI / Headless / JSONL / Async TUI / TOML Config)
 ### 构建与安装
 
 ```bash
-# 通过 flake 构建（生成 mini-nix-agent 二进制及 mna 符号链接）
+# 通过 flake 构建（生成 mna 二进制及 mna 符号链接）
 nix build .
-./result/bin/mini-nix-agent --help
+./result/bin/mna --help
 ./result/bin/mna env init --print
 ```
 
 ### 配置 (`config.toml`)
 
-配置按优先级合并：`内置默认 < <agent_dir>/config.toml < <project_root>/.mini-nix-agent/config.toml < 环境变量 < CLI 参数`。
+配置按优先级合并：`内置默认 < <agent_dir>/config.toml < <project_root>/.mna/config.toml < 环境变量 < CLI 参数`。
 
 ```toml
 [model]

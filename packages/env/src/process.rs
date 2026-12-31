@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mini_nix_agent_core::{CancellationToken, FlakeSource, OutputStream};
+use mna_core::{CancellationToken, FlakeSource, OutputStream};
 use std::fmt;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;

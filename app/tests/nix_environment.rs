@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use mini_nix_agent::env::{
+use mna::env::{
     build_flake_shell_expr, clean_cache_dir, collect_flake_files, collect_project_flake_files,
     ensure_project_flake_file, merge_dev_envs, percent_encode_uri_path, project_flake_path,
     render_dev_env_script, run_process_group, CancellationToken, DevEnvJson, DevEnvVar, EnvHealth,
@@ -1058,7 +1058,7 @@ async fn encapsulated_degraded_health_falls_back_and_recovers_without_caller_fla
     let removed = env.clean_cache(None).unwrap();
     assert!(removed >= 1);
     assert_eq!(
-        clean_cache_dir(&mini_nix_agent::env::project_cache_dir(
+        clean_cache_dir(&mna::env::project_cache_dir(
             agent_tmp.path(),
             &resolved.project_root
         ))

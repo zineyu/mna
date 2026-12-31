@@ -1,4 +1,4 @@
-use mini_nix_agent_core::CostRates;
+use mna_core::CostRates;
 use serde::{Deserialize, Serialize};
 
 fn default_model_name() -> String {

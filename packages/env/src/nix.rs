@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mini_nix_agent_core::{CancellationToken, EnvHealth, EnvSnapshot, FlakeSource};
+use mna_core::{CancellationToken, EnvHealth, EnvSnapshot, FlakeSource};
 
 use crate::cache::{
     atomic_write_file, clean_cache_dir, compute_agent_fingerprint, compute_merged_fingerprint,

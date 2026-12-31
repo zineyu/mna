@@ -1,5 +1,5 @@
 [package]
-name = "mini-nix-agent-env"
+name = "mna-env"
 version.workspace = true
 edition.workspace = true
 
@@ -13,7 +13,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-mini-nix-agent-core.workspace = true
+mna-core.workspace = true
 
 [lints]
 workspace = true

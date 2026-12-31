@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use mini_nix_agent_core::{CancellationToken, Message, TokenUsage, ToolCall, ToolDefinition};
+use mna_core::{CancellationToken, Message, TokenUsage, ToolCall, ToolDefinition};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

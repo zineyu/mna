@@ -1,4 +1,4 @@
-use mini_nix_agent_core::Message;
+use mna_core::Message;
 
 use crate::config::ContextConfig;
 

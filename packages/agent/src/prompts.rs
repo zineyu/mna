@@ -1,4 +1,4 @@
-use mini_nix_agent_core::{EnvSnapshot, FlakeSource};
+use mna_core::{EnvSnapshot, FlakeSource};
 
 pub fn render_system_prompt(env: &EnvSnapshot) -> String {
     format!(
@@ -10,7 +10,7 @@ Current Nix shell environment:\n\
 - Dedicated agent flake.nix: {agent_flake_nix}\n\
 - Pure / isolated env: {nix_pure}\n\
 - Platform: {system} ({release}, {machine})\n\n\
-Your shell is constructed at runtime by **merging** the project's `flake.nix` devShell (if present) with the dedicated per-project `flake.nix` devShell stored in the project's git-ignored `.mini-nix-agent/` directory:\n\
+Your shell is constructed at runtime by **merging** the project's `flake.nix` devShell (if present) with the dedicated per-project `flake.nix` devShell stored in the project's git-ignored `.mna/` directory:\n\
 `{agent_flake_nix}`\n\n\
 You are explicitly **allowed to inspect and edit `{agent_flake_nix}`** (for example, adding flake `inputs`, adding CLI tools/packages to `packages = with pkgs; [ ... ];`, setting variables in `env = {{ ... }};`, or customizing `shellHook`). Changes to `{agent_flake_nix}` take effect automatically on the very next command without dirtying the project's git status.\n\n\
 Use the provided tools:\n\
