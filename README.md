@@ -1,6 +1,6 @@
 # mna
 
-一个使用 **Rust** 编写的极简 Nix-native SWE Agent。
+一个使用 **Rust** 编写的极简 Nix-native Agent。
 
 ## 架构概览
 

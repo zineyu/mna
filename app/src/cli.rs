@@ -14,7 +14,7 @@ pub enum OutputFormat {
 #[command(
     name = "mna",
     version,
-    about = "Minimal SWE agent powered by a per-project Nix flake.nix merged with the project's flake.nix."
+    about = "Minimal agent powered by a per-project Nix flake.nix merged with the project's flake.nix."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -23,7 +23,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Run the SWE agent inside the merged Nix flake shell environment
+    /// Run the agent inside the merged Nix flake shell environment
     Run(Box<RunArgs>),
     /// Launch the interactive terminal UI
     Tui(Box<TuiArgs>),

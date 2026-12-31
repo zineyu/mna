@@ -1,5 +1,5 @@
 {
-  description = "Minimal SWE agent using Nix as the default shell execution environment";
+  description = "Minimal agent using Nix as the default shell execution environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -35,7 +35,7 @@
           '';
 
           meta = with pkgs.lib; {
-            description = "Minimal SWE agent using Nix as the default shell execution environment";
+            description = "Minimal agent using Nix as the default shell execution environment";
             mainProgram = "mna";
             license = licenses.mit;
             platforms = systems;
